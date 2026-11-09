@@ -124,6 +124,10 @@ ALLOWED_TOP_LEVEL_FIELDS: dict[str, frozenset[str]] = {
             "user",
             "dest_host_key_fpr",
             "session_bound",
+            # v6 (ADR-0053 amendment): CONNECTION-scoped boolean — did any
+            # verified session-bind on this agent connection declare itself a
+            # forwarding binding. Always present, never null.
+            "forwarded",
         }
     ),
     "ssh_sign_denied": frozenset(
@@ -137,6 +141,7 @@ ALLOWED_TOP_LEVEL_FIELDS: dict[str, frozenset[str]] = {
             "user",
             "dest_host_key_fpr",
             "session_bound",
+            "forwarded",
         }
     ),
 }
@@ -282,6 +287,7 @@ def test_representative_records_stay_within_field_allowlist() -> None:
             "user": "ansible",
             "dest_host_key_fpr": "SHA256:def",
             "session_bound": True,
+            "forwarded": False,
         },
         "ssh_sign_denied": {
             "type": "ssh_sign_denied",
@@ -289,10 +295,11 @@ def test_representative_records_stay_within_field_allowlist() -> None:
             "peer_uid": 1000,
             "key_fpr": "SHA256:abc",
             "binding_name": "MAINFRAME",
-            "reason": "host_key_not_pinned",
+            "reason": "forwarded_session_refused",
             "user": "ansible",
-            "dest_host_key_fpr": None,
-            "session_bound": False,
+            "dest_host_key_fpr": "SHA256:def",
+            "session_bound": True,
+            "forwarded": True,
         },
     }
     assert set(corpus) == set(AUDIT_EVENT_TYPES), "representative corpus must cover every type"

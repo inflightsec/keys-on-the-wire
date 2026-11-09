@@ -42,6 +42,23 @@ class SshBindingSpec(BaseModel):
     # signature is audited with the distinct reason
     # `sign_allowed_unbound_session`.
     allow_unbound_sessions: bool = False
+    # ADR-0053 amendment (2026-11-09): sign on a FORWARDED agent connection.
+    # Default false, and that default is the point. When a client forwards
+    # kow's socket to a remote machine (`ssh -A` / `ForwardAgent yes`, or a
+    # desktop tool that does it for you), the far end can ask kow to sign — so
+    # the requester is no longer the local caller kow admitted by uid, and
+    # `allowed_uids` stops describing who is using the key. Pinned host keys
+    # still bound WHERE a signature may go, but a hostile hop reaches every
+    # host this binding pins, for as long as it holds the socket.
+    #
+    # You probably do not need this. `ProxyJump` (`ssh -J`) authenticates to
+    # each hop from the LOCAL agent and never forwards the socket, so a jump
+    # chain works with this left false — pin every hop's host key instead.
+    # Turn it on only for a workflow that genuinely requires the remote side
+    # to use your agent, and only toward hosts you would hand the key to.
+    # Every signature taken this way audits `forwarded: true` and logs a
+    # warning.
+    allow_forwarded_sessions: bool = False
 
     @field_validator("host_keys")
     @classmethod

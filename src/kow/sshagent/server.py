@@ -24,6 +24,7 @@ import socket
 import struct
 import threading
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from kow.backends import BackendUnavailableError, SecretNotFoundError
@@ -69,6 +70,18 @@ _SUCCESS = frame(bytes([SSH_AGENT_SUCCESS]))
 # Idle client timeout. An ssh client does its agent round-trips in
 # milliseconds; a connection idling longer is holding a thread hostage.
 _RECV_TIMEOUT_S = 30.0
+
+
+@dataclass
+class _ConnState:
+    """Per-connection state. Bounded by construction: the bind list is capped
+    at MAX_BINDINGS_PER_CONNECTION and both sets grow only alongside it."""
+
+    session_bindings: list[SessionBinding] = field(default_factory=list)
+    poisoned_session_ids: set[bytes] = field(default_factory=set)
+    # True once ANY verified session-bind on this connection declared itself a
+    # forwarding binding. Write-once; see _handle_session_bind.
+    forwarded: bool = False
 
 
 class SshAgentServer:
@@ -185,13 +198,12 @@ class SshAgentServer:
             _log.warning("ssh-agent connection from disallowed uid %d refused", uid)
             return  # close without a protocol reply
         conn.settimeout(_RECV_TIMEOUT_S)
-        session_bindings: list[SessionBinding] = []
-        poisoned_session_ids: set[bytes] = set()
+        state = _ConnState()
         while not self._stopping.is_set():
             msg = self._recv_message(conn)
             if msg is None:
                 return
-            conn.sendall(self._dispatch(msg, uid, session_bindings, poisoned_session_ids))
+            conn.sendall(self._dispatch(msg, uid, state))
 
     def _recv_message(self, conn: socket.socket) -> bytes | None:
         """One length-prefixed agent message, or None on EOF/timeout/overrun."""
@@ -217,13 +229,7 @@ class SshAgentServer:
 
     # -- dispatch ----------------------------------------------------------
 
-    def _dispatch(
-        self,
-        msg: bytes,
-        uid: int,
-        session_bindings: list[SessionBinding],
-        poisoned_session_ids: set[bytes],
-    ) -> bytes:
+    def _dispatch(self, msg: bytes, uid: int, state: _ConnState) -> bytes:
         try:
             r = Reader(msg)
             msg_type = r.byte()
@@ -235,15 +241,11 @@ class SshAgentServer:
                 data = r.string()
                 flags = r.uint32()
                 r.expect_end()
-                return self._handle_sign(
-                    key_blob, data, flags, uid, session_bindings, poisoned_session_ids
-                )
+                return self._handle_sign(key_blob, data, flags, uid, state)
             if msg_type == SSH_AGENTC_EXTENSION:
                 name = r.string()
                 if name == SESSION_BIND:
-                    return self._handle_session_bind(
-                        r.take(r.remaining), uid, session_bindings, poisoned_session_ids
-                    )
+                    return self._handle_session_bind(r.take(r.remaining), uid, state)
                 return _FAILURE  # unknown extension
             return _FAILURE  # ADD/REMOVE/LOCK/anything else: refused
         except WireError:
@@ -282,6 +284,7 @@ class SshAgentServer:
                     pinned_host_key_blobs=pinned,
                     users=tuple(spec.users) if spec.users is not None else None,
                     allow_unbound_sessions=spec.allow_unbound_sessions,
+                    allow_forwarded_sessions=spec.allow_forwarded_sessions,
                 )
             )
         return tuple(out)
@@ -295,21 +298,21 @@ class SshAgentServer:
 
     # -- session-bind ------------------------------------------------------
 
-    def _handle_session_bind(
-        self,
-        payload: bytes,
-        uid: int,
-        session_bindings: list[SessionBinding],
-        poisoned_session_ids: set[bytes],
-    ) -> bytes:
+    def _handle_session_bind(self, payload: bytes, uid: int, state: _ConnState) -> bytes:
         try:
             binding = parse_and_verify(payload)
         except WireError:
             return _FAILURE
-        if binding.session_id in poisoned_session_ids:
+        # LATCHES on any VERIFIED forwarding binding and is never cleared for
+        # the life of the connection. Only verified binds count (a forged one
+        # never reaches here), and a later well-formed bind cannot launder the
+        # connection back to "local".
+        if binding.is_forwarding:
+            state.forwarded = True
+        if binding.session_id in state.poisoned_session_ids:
             return _FAILURE
         existing = next(
-            (sb for sb in session_bindings if sb.session_id == binding.session_id),
+            (sb for sb in state.session_bindings if sb.session_id == binding.session_id),
             None,
         )
         if existing is not None:
@@ -318,12 +321,12 @@ class SshAgentServer:
             # Same session id, different host key: the documented smuggling
             # shape. Poison the id for the life of the connection so neither
             # record can ever match a sign request.
-            session_bindings.remove(existing)
-            poisoned_session_ids.add(binding.session_id)
+            state.session_bindings.remove(existing)
+            state.poisoned_session_ids.add(binding.session_id)
             return _FAILURE
-        if len(session_bindings) >= MAX_BINDINGS_PER_CONNECTION:
+        if len(state.session_bindings) >= MAX_BINDINGS_PER_CONNECTION:
             return _FAILURE
-        session_bindings.append(binding)
+        state.session_bindings.append(binding)
         self._audit.emit(
             {
                 "type": "ssh_session_bound",
@@ -338,13 +341,7 @@ class SshAgentServer:
     # -- signing -----------------------------------------------------------
 
     def _handle_sign(
-        self,
-        key_blob: bytes,
-        data: bytes,
-        flags: int,
-        uid: int,
-        session_bindings: list[SessionBinding],
-        poisoned_session_ids: set[bytes],
+        self, key_blob: bytes, data: bytes, flags: int, uid: int, state: _ConnState
     ) -> bytes:
         request_id = str(uuid.uuid4())
         userauth: UserauthRequest | None
@@ -352,8 +349,12 @@ class SshAgentServer:
             userauth = parse_userauth(data)
         except WireError:
             userauth = None
-        live = [sb for sb in session_bindings if sb.session_id not in poisoned_session_ids]
-        decision = decide_sign(self._resolve_bindings(), key_blob, userauth, tuple(live))
+        live = [
+            sb for sb in state.session_bindings if sb.session_id not in state.poisoned_session_ids
+        ]
+        decision = decide_sign(
+            self._resolve_bindings(), key_blob, userauth, tuple(live), state.forwarded
+        )
         event = {
             "request_id": request_id,
             "peer_uid": uid,
@@ -367,6 +368,10 @@ class SshAgentServer:
                 else None
             ),
             "session_bound": decision.matched_bind is not None,
+            # CONNECTION-scoped: did any verified session-bind on this agent
+            # connection declare itself a forwarding binding. Not read off the
+            # matched session, which a forwarded remote reports as false.
+            "forwarded": state.forwarded,
         }
         if not decision.allowed:
             self._audit.emit({"type": "ssh_sign_denied", **event})
@@ -406,6 +411,14 @@ class SshAgentServer:
             _log.warning(
                 "ssh binding %r signed WITHOUT a session-bind destination "
                 "check (allow_unbound_sessions)",
+                decision.binding.name,
+            )
+        if state.forwarded:
+            # Reachable only via allow_forwarded_sessions: the signature was
+            # requested through a FORWARDED socket, so the asker is a remote
+            # host, not the local uid. Logged every time, by design.
+            _log.warning(
+                "ssh binding %r signed on a FORWARDED agent connection (allow_forwarded_sessions)",
                 decision.binding.name,
             )
         return frame(bytes([SSH_AGENT_SIGN_RESPONSE]) + put_string(signature))

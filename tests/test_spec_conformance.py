@@ -342,3 +342,330 @@ def test_addon_publish_pattern_tripwire() -> None:
         "(reordered or synchronised writes change the race), then update "
         "this tripwire. A heuristic tether, not a semantic proof."
     )
+
+
+# ── ADR-0053 SSH signing oracle ─────────────────────────────────────────────
+#
+# The drift gate below is the strongest link in this file: the EXPECTED values
+# are not hand-written, they are computed by running the real
+# kow.sshagent.policy.decide_sign. The generated Quint module then asserts the
+# model returns the identical verdict. Any divergence between the shipped
+# implementation and specs/ssh_sign.qnt fails CI, in either direction.
+
+_SSH_KEY = b"k_fleet"
+_SSH_OTHER_KEY = b"k_other"
+_HK_PINNED = b"hk_mainframe"
+_HK_UNPINNED = b"hk_evil"
+
+
+def _ssh_cases() -> list[tuple[str, dict[str, Any]]]:
+    """(name, scenario) pairs spanning the verdict space, forwarding included."""
+    from kow.sshagent.userauth import METHOD_HOSTBOUND, METHOD_PUBLICKEY
+
+    def case(
+        *,
+        allow_forwarded: bool = False,
+        allow_unbound: bool = False,
+        pins: tuple[bytes, ...] = (_HK_PINNED,),
+        users: tuple[str, ...] | None = None,
+        key: bytes = _SSH_KEY,
+        ua_key: bytes = _SSH_KEY,
+        ua_present: bool = True,
+        user: str = "ansible",
+        service: str = "ssh-connection",
+        method: bytes = METHOD_PUBLICKEY,
+        ua_host: bytes | None = None,
+        bind: tuple[bytes, bool] | None = None,
+        session: str = "s1",
+        bind_session: str = "s1",
+        conn_fwd: bool = False,
+    ) -> dict[str, Any]:
+        return locals()
+
+    return [
+        ("forwarded_refused", case(bind=(_HK_PINNED, True))),
+        ("forwarded_opt_in", case(allow_forwarded=True, bind=(_HK_PINNED, True))),
+        (
+            "forwarded_opt_in_unpinned",
+            case(allow_forwarded=True, bind=(_HK_UNPINNED, True)),
+        ),
+        ("forwarded_precedes_pin", case(bind=(_HK_UNPINNED, True))),
+        ("forwarded_user_first", case(users=("root",), bind=(_HK_PINNED, True))),
+        ("local_allowed", case(bind=(_HK_PINNED, False))),
+        ("local_unpinned", case(bind=(_HK_UNPINNED, False))),
+        ("no_bind", case(bind=None)),
+        ("unbound_opt_in", case(allow_unbound=True, pins=(), bind=None)),
+        ("unknown_key", case(key=_SSH_OTHER_KEY, ua_key=_SSH_OTHER_KEY, bind=None)),
+        ("not_userauth", case(ua_present=False, bind=(_HK_PINNED, False))),
+        ("key_mismatch", case(ua_key=_SSH_OTHER_KEY, bind=(_HK_PINNED, False))),
+        ("bad_service", case(service="ssh-userauth", bind=(_HK_PINNED, False))),
+        (
+            "hostbound_ok",
+            case(method=METHOD_HOSTBOUND, ua_host=_HK_PINNED, bind=(_HK_PINNED, False)),
+        ),
+        (
+            "hostbound_mismatch",
+            case(method=METHOD_HOSTBOUND, ua_host=_HK_UNPINNED, bind=(_HK_PINNED, False)),
+        ),
+        (
+            "other_session_forwarding_ignored",
+            case(session="s1", bind_session="s2", bind=(_HK_PINNED, True)),
+        ),
+        # The connection latch: the shape the real attack takes, where the
+        # remote relays a bind that honestly reports itself NOT forwarding.
+        ("latch_relayed_local_bind", case(conn_fwd=True, bind=(_HK_PINNED, False))),
+        ("latch_no_bind", case(conn_fwd=True, bind=None)),
+        (
+            "latch_overrides_unbound",
+            case(conn_fwd=True, allow_unbound=True, pins=(), bind=None),
+        ),
+        (
+            "latch_opt_in_allows",
+            case(conn_fwd=True, allow_forwarded=True, bind=(_HK_PINNED, False)),
+        ),
+        (
+            "latch_opt_in_honours_pin",
+            case(conn_fwd=True, allow_forwarded=True, bind=(_HK_UNPINNED, False)),
+        ),
+    ]
+
+
+def _ssh_python_verdict(sc: dict[str, Any]) -> dict[str, Any]:
+    """Run the REAL implementation and normalise its verdict to the model's
+    record shape."""
+    from kow.sshagent.policy import ResolvedSshBinding, decide_sign
+    from kow.sshagent.sessionbind import SessionBinding
+    from kow.sshagent.userauth import UserauthRequest
+
+    binding = ResolvedSshBinding(
+        name="FLEET",
+        key_secret="K",
+        public_key_blob=_SSH_KEY,
+        pinned_host_key_blobs=sc["pins"],
+        users=sc["users"],
+        allow_unbound_sessions=sc["allow_unbound"],
+        allow_forwarded_sessions=sc["allow_forwarded"],
+    )
+    ua = (
+        UserauthRequest(
+            session_id=sc["session"].encode(),
+            username=sc["user"],
+            service=sc["service"],
+            method=sc["method"],
+            pubkey_alg=b"ssh-ed25519",
+            pubkey_blob=sc["ua_key"],
+            host_key_blob=sc["ua_host"],
+        )
+        if sc["ua_present"]
+        else None
+    )
+    binds: tuple[SessionBinding, ...] = ()
+    if sc["bind"] is not None:
+        host, fwd = sc["bind"]
+        binds = (
+            SessionBinding(
+                host_key_blob=host,
+                session_id=sc["bind_session"].encode(),
+                is_forwarding=fwd,
+            ),
+        )
+    d = decide_sign((binding,), sc["key"], ua, binds, sc["conn_fwd"])
+    return {
+        "allowed": d.allowed,
+        "reason": d.reason,
+        "bindingName": d.binding.name if d.binding is not None else "",
+        "matchedHostKey": (
+            d.matched_bind.host_key_blob.decode() if d.matched_bind is not None else ""
+        ),
+        "matchedForwarded": (d.matched_bind.is_forwarding if d.matched_bind is not None else False),
+        "haveMatch": d.matched_bind is not None,
+    }
+
+
+def _ssh_quint_call(sc: dict[str, Any]) -> str:
+    from kow.sshagent.userauth import METHOD_HOSTBOUND
+
+    users = "Set()" if sc["users"] is None else "Set(" + ", ".join(_q(u) for u in sc["users"]) + ")"
+    pins = "Set(" + ", ".join(_q(p.decode()) for p in sc["pins"]) + ")"
+    binding = (
+        f'{{ name: "FLEET", pubKey: {_q(_SSH_KEY.decode())}, pins: {pins}, '
+        f"users: {users}, allowUnbound: {str(sc['allow_unbound']).lower()}, "
+        f"allowForwarded: {str(sc['allow_forwarded']).lower()} }}"
+    )
+    method = "hostbound" if sc["method"] == METHOD_HOSTBOUND else "publickey"
+    ua = (
+        f"{{ sessionId: {_q(sc['session'])}, user: {_q(sc['user'])}, "
+        f"service: {_q(sc['service'])}, method: {_q(method)}, "
+        f"pubKey: {_q(sc['ua_key'].decode())}, "
+        f"hostKey: {_q(sc['ua_host'].decode() if sc['ua_host'] else '')} }}"
+    )
+    if sc["bind"] is None:
+        binds = "[]"
+    else:
+        host, fwd = sc["bind"]
+        binds = (
+            f"[{{ hostKey: {_q(host.decode())}, sessionId: {_q(sc['bind_session'])}, "
+            f"forwarding: {str(fwd).lower()} }}]"
+        )
+    return (
+        f"decideSign([{binding}], {_q(sc['key'].decode())}, {ua}, "
+        f"{str(sc['ua_present']).lower()}, {binds}, "
+        f"{str(sc['conn_fwd']).lower()})"
+    )
+
+
+def _ssh_expected_expr(v: dict[str, Any]) -> str:
+    return (
+        f"{{ allowed: {str(v['allowed']).lower()}, reason: {_q(v['reason'])}, "
+        f"bindingName: {_q(v['bindingName'])}, "
+        f"matchedHostKey: {_q(v['matchedHostKey'])}, "
+        f"matchedForwarded: {str(v['matchedForwarded']).lower()}, "
+        f"haveMatch: {str(v['haveMatch']).lower()} }}"
+    )
+
+
+def generate_ssh_conformance_module() -> Path:
+    """Emit one Quint check per scenario, expectations taken from the real
+    decide_sign()."""
+    checks: list[str] = []
+    names: list[str] = []
+    for name, sc in _ssh_cases():
+        verdict = _ssh_python_verdict(sc)
+        val = "sx_" + name
+        names.append(val)
+        checks.append(
+            f"  // {name}\n"
+            f"  val {val} = {_ssh_quint_call(sc)}\n"
+            f"    == {_ssh_expected_expr(verdict)}"
+        )
+    GENERATED.mkdir(exist_ok=True)
+    out = GENERATED / "ssh_conformance.qnt"
+    out.write_text(
+        "// GENERATED by tests/test_spec_conformance.py — do not edit, do not commit.\n"
+        "// Expectations are the OUTPUT of kow.sshagent.policy.decide_sign, so a\n"
+        "// mismatch here is real implementation/model drift (ADR-0053).\n"
+        "module ssh_conformance {\n"
+        '  import ssh_sign_model.* from "../ssh_sign"\n\n' + "\n".join(checks) + "\n\n"
+        f"  val allSshCases = {' and '.join(names)}\n\n"
+        "  var probed: bool\n"
+        "  action init = probed' = allSshCases\n"
+        "  action step = probed' = probed\n"
+        "  val sshCasesHold = probed\n"
+        "}\n"
+    )
+    return out
+
+
+def test_ssh_sign_implementation_matches_model() -> None:
+    """Drift gate: the shipped decide_sign and specs/ssh_sign.qnt agree on
+    every scenario, forwarding cases included."""
+    module = generate_ssh_conformance_module()
+    proc = run_quint(
+        "run",
+        "--invariant=sshCasesHold",
+        "--max-samples=1",
+        "--max-steps=1",
+        str(module.relative_to(REPO)),
+    )
+    assert proc.returncode == 0, (
+        "implementation/model drift — kow.sshagent.policy.decide_sign disagrees "
+        "with specs/ssh_sign.qnt:\n" + proc.stdout.decode() + proc.stderr.decode()
+    )
+
+
+def test_ssh_sign_named_scenarios() -> None:
+    """The attack, the opt-in and the near-misses, as model scenarios."""
+    proc = run_quint("test", "--main=sshSignTests", "specs/ssh_sign.qnt")
+    assert proc.returncode == 0, proc.stdout.decode() + proc.stderr.decode()
+
+
+def test_ssh_sign_gate_invariants() -> None:
+    """The safety properties over a random walk of the request space."""
+    proc = run_quint(
+        "run",
+        "--main=sshSignSpec",
+        "--invariant=allSshGates",
+        "--max-samples=2000",
+        "--max-steps=12",
+        "specs/ssh_sign.qnt",
+    )
+    assert proc.returncode == 0, proc.stdout.decode() + proc.stderr.decode()
+
+
+def test_ssh_forwarding_invariant_is_falsifiable() -> None:
+    """The gate-less 1.2.0 oracle MUST violate the forwarding invariant.
+
+    Without this, `noForwardedWithoutOptIn` could be vacuously true and the
+    check above would prove nothing.
+    """
+    proc = run_quint(
+        "run",
+        "--main=sshSignBuggy",
+        "--invariant=noForwardedWithoutOptIn",
+        "--max-samples=2000",
+        "--max-steps=10",
+        "specs/ssh_sign.qnt",
+    )
+    assert proc.returncode != 0, (
+        "the forwarding invariant did NOT fail against the gate-less model — "
+        "it is vacuous and proves nothing"
+    )
+    assert b"violation" in proc.stdout.lower() + proc.stderr.lower(), (
+        "quint failed without reporting a violation (crash or typo, not a "
+        "counterexample):\n" + proc.stdout.decode() + proc.stderr.decode()
+    )
+
+
+def test_ssh_latch_state_machine_safety() -> None:
+    """The latch is maintained write-once across ordered bind/sign steps.
+
+    The decision-level checks above feed the latch in as an input; this is the
+    only check that the latch itself cannot be cleared or skipped.
+    """
+    proc = run_quint(
+        "run",
+        "--main=sshLatch",
+        "--invariant=allLatchProps",
+        "--max-samples=4000",
+        "--max-steps=14",
+        "specs/ssh_sign.qnt",
+    )
+    assert proc.returncode == 0, proc.stdout.decode() + proc.stderr.decode()
+
+
+@pytest.mark.parametrize("invariant", ["neverSigns", "latchNeverSet"])
+def test_ssh_latch_model_is_not_vacuous(invariant: str) -> None:
+    """Both witnesses must be reachable, or the safety check above is
+    satisfied by a model that simply never acts. An earlier version of this
+    model WAS vacuous (nondet inside `any {}` pinned the latch false), which
+    is why these witnesses exist.
+    """
+    proc = run_quint(
+        "run",
+        "--main=sshLatch",
+        f"--invariant={invariant}",
+        "--max-samples=4000",
+        "--max-steps=12",
+        "specs/ssh_sign.qnt",
+    )
+    assert proc.returncode != 0, (
+        f"{invariant} was never violated — the latch model cannot reach that "
+        "state, so its safety property proves nothing"
+    )
+
+
+def test_ssh_latch_write_once_is_falsifiable() -> None:
+    """A last-write-wins latch (local bind after a forwarding bind launders
+    the connection) MUST be caught by the safety property."""
+    proc = run_quint(
+        "run",
+        "--main=sshLatchBuggy",
+        "--invariant=noSignatureAfterForward",
+        "--max-samples=4000",
+        "--max-steps=14",
+        "specs/ssh_sign.qnt",
+    )
+    assert proc.returncode != 0, (
+        "the buggy last-write-wins latch passed — the latch property is too "
+        "weak to catch a regression in latch maintenance"
+    )

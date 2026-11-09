@@ -235,6 +235,9 @@ def _binding(**over) -> ResolvedSshBinding:
         "pinned_host_key_blobs": (b"host1",),
         "users": None,
         "allow_unbound_sessions": False,
+        # ADR-0053 amendment: default-deny forwarded sessions. The dedicated
+        # table for this flag lives in test_sshagent_forwarding.py.
+        "allow_forwarded_sessions": False,
     }
     return ResolvedSshBinding(**{**defaults, **over})
 
@@ -289,6 +292,14 @@ _BOUND = SessionBinding(host_key_blob=b"host1", session_id=b"sid", is_forwarding
             REASON_HOSTBOUND_MISMATCH,
         ),
         ((_binding(),), b"pub", _ua(), (_BOUND,), True, REASON_SIGN_ALLOWED),
+        (
+            (_binding(),),
+            b"pub",
+            _ua(),
+            (SessionBinding(host_key_blob=b"host1", session_id=b"sid", is_forwarding=True),),
+            False,
+            "forwarded_session_refused",
+        ),
         (
             (_binding(allow_unbound_sessions=True, pinned_host_key_blobs=()),),
             b"pub",

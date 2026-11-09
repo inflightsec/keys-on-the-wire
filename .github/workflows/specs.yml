@@ -13,6 +13,8 @@ on:
       - 'tests/test_spec_conformance.py'
       - 'src/kow/policy.py'
       - 'src/kow/addon.py'
+      - 'src/kow/sshagent/policy.py'
+      - 'src/kow/sshagent/server.py'
       - '.github/workflows/specs.yml'
   pull_request:
     branches: [main]
@@ -22,6 +24,8 @@ on:
       - 'tests/test_spec_conformance.py'
       - 'src/kow/policy.py'
       - 'src/kow/addon.py'
+      - 'src/kow/sshagent/policy.py'
+      - 'src/kow/sshagent/server.py'
       - '.github/workflows/specs.yml'
   workflow_dispatch:
 
@@ -70,6 +74,7 @@ jobs:
         run: |
           quint typecheck specs/decide.qnt
           quint typecheck specs/rotation.qnt
+          quint typecheck specs/ssh_sign.qnt
 
       - name: Fixture conformance + invariant battery
         env:
@@ -106,3 +111,21 @@ jobs:
           quint verify --main=rotationStrict --invariant=allSafe --max-steps=15 specs/rotation.qnt
           quint verify --main=rotationStrictRevoking --invariant=allSafe --max-steps=12 specs/rotation.qnt
           must_violate --main=rotationBuggy --invariant=noStaleServe --max-steps=15 specs/rotation.qnt
+          # ADR-0053 SSH signing oracle. Each step draws fresh inputs and the
+          # verdict is a pure function of them, so a small depth is exhaustive
+          # over the modelled universe rather than a sample.
+          quint test --main=sshSignTests specs/ssh_sign.qnt
+          quint verify --main=sshSignSpec --invariant=allSshGates --max-steps=4 specs/ssh_sign.qnt
+          # The gate-less 1.2.0 oracle MUST fail the forwarding invariant, or
+          # that invariant is vacuous and proves nothing.
+          must_violate --main=sshSignBuggy --invariant=noForwardedWithoutOptIn --max-steps=3 specs/ssh_sign.qnt
+          # The LATCH itself, as a state machine over ordered bind/sign steps:
+          # the decision checks above take the latch as an input, so only this
+          # module verifies that the latch is actually maintained write-once.
+          quint verify --main=sshLatch --invariant=noSignatureAfterForward --max-steps=6 specs/ssh_sign.qnt
+          # Non-vacuity: a model that can neither sign nor latch would satisfy
+          # the property by doing nothing. Both witnesses must be reachable.
+          must_violate --main=sshLatch --invariant=neverSigns --max-steps=6 specs/ssh_sign.qnt
+          must_violate --main=sshLatch --invariant=latchNeverSet --max-steps=6 specs/ssh_sign.qnt
+          # A last-write-wins latch launders the connection. MUST be caught.
+          must_violate --main=sshLatchBuggy --invariant=noSignatureAfterForward --max-steps=6 specs/ssh_sign.qnt

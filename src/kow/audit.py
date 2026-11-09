@@ -23,7 +23,17 @@ from typing import Any
 #         `ssh_sign_allowed`, `ssh_sign_denied`. Key material never appears;
 #         keys are named by SHA256 fingerprint only. No change to any
 #         existing event.
-AUDIT_CONTRACT_VERSION = 5
+#   v6 -> ADR-0053 amendment: `forwarded` on `ssh_sign_allowed` /
+#         `ssh_sign_denied`. ALWAYS a boolean, never null, and
+#         CONNECTION-scoped: true once any verified session-bind on that agent
+#         connection declared itself a forwarding binding. It is deliberately
+#         NOT the matched session's own flag — a forwarded remote relays its
+#         bind with that flag false (see ADR-0053 amendment), so a per-session
+#         reading would under-report the exact case operators care about. Adds
+#         the deny reason `forwarded_session_refused`. Post-match denials now
+#         also carry `dest_host_key_fpr` + `session_bound: true`, which they
+#         previously under-reported. No field removed or renamed.
+AUDIT_CONTRACT_VERSION = 6
 
 # inject_decision `reason` for a secret whose BWS note carries no binding
 # (empty/missing note, or a mapping with no `host`). Distinct from
