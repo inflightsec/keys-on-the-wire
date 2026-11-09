@@ -68,7 +68,14 @@ jobs:
       - name: Install quint (pinned)
         # ubuntu-latest ships node; version-pinned global install, no
         # setup-node action needed. Ignore lifecycle scripts on principle.
-        run: npm install -g --ignore-scripts @informalsystems/quint@0.32.0
+        #
+        # zizmor's adhoc-packages audit (new in 1.31) wants a lockfile here.
+        # Carrying a package.json + package-lock.json for one CI-only
+        # verification tool adds a supply-chain surface to maintain for no
+        # gain over an exact version pin plus --ignore-scripts, which is what
+        # the lockfile would buy us. Suppressed narrowly so every other audit
+        # stays live on this step.
+        run: npm install -g --ignore-scripts @informalsystems/quint@0.32.0 # zizmor: ignore[adhoc-packages]
 
       - name: Typecheck models
         run: |
