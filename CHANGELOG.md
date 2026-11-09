@@ -6,11 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [1.2.0], 2026-10-11
+## [1.2.0], 2026-11-09
 
 ### Added
 
-- **SSH signing oracle** (experimental, Linux-only, opt-in) — [ADR-0053](docs/adrs/ADR-0053-ssh-agent-signing-oracle.md). kow speaks the SSH agent protocol and signs challenges with vault-held keys, so the caller never holds the private key. A verified `session-bind@openssh.com` proof pins each session to per-binding host keys. Refuses to start without `SO_PEERCRED` (macOS).
+- **SSH signing oracle** (experimental, Linux-only, opt-in) — [ADR-0053](docs/adrs/ADR-0053-ssh-agent-signing-oracle.md). kow speaks the SSH agent protocol and signs challenges with vault-held keys, so the caller never holds the private key. A verified `session-bind@openssh.com` proof pins each session to per-binding host keys, and a forwarded agent connection is refused unless the binding opts in (see Security below). Refuses to start without `SO_PEERCRED` (macOS).
 - **Vault notes that shadow a file binding now warn at load**, loudly when the note downgrades a richer injector to static header substitution.
 - **Request-splitting guard on note-settable text.** Unicode break characters in `header`, `format` or the secret value are refused fail-closed (NEL/LS/PS, not just CRLF), and header names must be valid RFC 7230 tokens.
 - **`kow secret add --stdin-raw`** reads stdin byte for byte, keeping the trailing newline a PEM needs. `--stdin` strips it, which silently truncated multi-line credentials to their first line.
@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Audit contract v6**, carrying the SSH oracle's three new event types (`ssh_session_bound`, `ssh_sign_allowed`, `ssh_sign_denied`). Each signing verdict reports `forwarded` as a plain boolean — connection-scoped, never null — alongside the deny reason `forwarded_session_refused`. Key material never appears; keys are named by SHA256 fingerprint. No existing field was removed or renamed, so a v4 consumer keeps parsing.
 - **New placeholders use the `kow-PLACEHOLDER-` prefix.** Derived placeholders still emit `avp-`, because flipping them would stop injection for every already-written env file until `kow env` was re-run. Both are accepted on read, so existing notes stay valid and must not be edited. Derivation flips in 2.0.0 with a migration. See the [ADR-0045](docs/adrs/ADR-0045-rename-keys-on-the-wire.md) amendment.
 
 ### Fixed
@@ -27,6 +28,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Correction: off Google infrastructure, `impersonate` with `source: adc` is not safer, and ADR-0050 said it was.** ADC resolves to a plaintext file holding a long-lived **user** refresh token. It is the keyless answer on GCE, GKE and Cloud Run; elsewhere, use a seat key.
 - **`kow-keyd set` updates in place** rather than delete-then-add, which could leave the keychain holding no value at all.
 - **macOS e2e substitution assertions never reached the proxy.** curl has treated localhost as implicit no-proxy since 7.86, so the requests went direct and the unchanged placeholder looked like a substitution failure. Now passes `--noproxy ""`.
+
+### Security
+
+- **kow refuses to sign on a forwarded SSH agent connection** ([ADR-0053 amendment](docs/adrs/ADR-0053-ssh-agent-signing-oracle.md)). Agent forwarding hands the far end of an SSH session the right to use your agent. If kow's socket is forwarded — `ssh -A`, `ForwardAgent yes`, or a desktop tool doing it unasked ([the 2026-11 ChatGPT Desktop report](https://news.ycombinator.com/item?id=50422628)) — the remote machine can ask kow for signatures covering every host that binding pinned. Host-key pinning bounds *where* a signature may go; on a forwarded socket nothing bounds *who is asking*, and `allowed_uids` stops describing the requester.
+
+  kow latches a per-connection flag when any verified session-bind on an agent connection declares itself a forwarding binding, then refuses to sign on that connection. The per-binding `allow_forwarded_sessions` (**default false**) is the deliberate opt-in; every signature taken that way audits `forwarded: true` and logs a warning. `ProxyJump` does not need it, because it authenticates each hop from the local agent and never forwards the socket — pin each hop's host key instead.
+
+  The check has to be connection-scoped. The flag marks the connection OpenSSH opens to serve the forward, while the remote's own ssh relays its session-bind with the flag `false` because it believes it is authenticating. Reading the flag off the matched session therefore misses the attack entirely.
+
+  Scope of the claim: this stops *cooperative* forwarders, which is the reported attack class — the tools involved shell out to stock OpenSSH and so mark the connection. A hostile process already running at an allowed uid can relay the socket without ever sending a forwarding bind. That is the same-uid attacker kow has always documented as out of scope (`docs/architecture.md` T-3), and the host pin still confines it to pinned destinations.
 
 ## [1.1.1], 2026-08-28
 

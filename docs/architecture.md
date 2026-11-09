@@ -312,12 +312,14 @@ The full trace, including the `http_connect` hook the diagrams elide:
 
 JSONL, append-only via `chattr +a`. One event per line. Every record carries
 `v` — the audit JSON contract version (`AUDIT_CONTRACT_VERSION` in `audit.py`).
-**Current version: 5** (v2 added `binding_source` to `inject_decision` and the
+**Current version: 6** (v2 added `binding_source` to `inject_decision` and the
 `no_binding_in_notes` reason, per ADR-0011; v3 added the `honeytoken_triggered`
 event, per ADR-0019; v4 added the `policy_advisory`
 event type, per ADR-0047; v5 added the three ssh-agent oracle events
 `ssh_session_bound` / `ssh_sign_allowed` / `ssh_sign_denied`, per ADR-0053 —
-keys appear as SHA256 fingerprints only, never blobs or signed data). Bumping
+keys appear as SHA256 fingerprints only, never blobs or signed data; v6 added
+`forwarded` to the two `ssh_sign_*` events plus the deny reason
+`forwarded_session_refused`, per the ADR-0053 amendment). Bumping
 this version is a contract change: see hard constraint #3 in
 [`AGENTS.md`](../AGENTS.md).
 

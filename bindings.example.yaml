@@ -586,3 +586,8 @@ backend:
 #       users: [ansible]                  # optional username pin
 #       # allow_unbound_sessions: true    # LOUD opt-out: no destination check
 #       #                                 # (only for non-OpenSSH clients)
+#       # allow_forwarded_sessions: true  # LOUD opt-out: sign on a FORWARDED
+#       #                                 # agent connection (ssh -A). Default
+#       #                                 # false; the remote host can then use
+#       #                                 # this key toward every pinned host.
+#       #                                 # ProxyJump (-J) does NOT need this.
