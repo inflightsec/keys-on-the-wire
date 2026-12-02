@@ -38,6 +38,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from jinja2.visitor import NodeVisitor
 
 __all__ = [
+    "MAX_RENDER_VALUE_LEN",
     "MAX_TEMPLATE_SOURCE_LEN",
     "KowTemplate",
     "TemplateRenderError",
@@ -53,6 +54,14 @@ __all__ = [
 # AST walk runs. Operator-side guardrail; not a defense against an
 # adversarial bindings.yaml (which is already game over per threat model).
 MAX_TEMPLATE_SOURCE_LEN = 4096
+
+# Resource bound on every filter/function input and on the rendered output.
+# The source cap alone does not bound OUTPUT: each b64encode grows its input
+# by 4/3, so a 600-byte chain of 50 turned a 9-byte value into ~19.5M chars.
+# Checking each helper's input stops a chain one step past the cap; the
+# final check bounds plain concatenation. 64 KiB is far above any real
+# credential (service-account JSON and PEM keys are a few KiB).
+MAX_RENDER_VALUE_LEN = 64 * 1024
 
 
 class UnsupportedTemplateError(ValueError):
@@ -84,6 +93,8 @@ class TemplateRenderError(Exception):
 def _require_str(name: str, value: Any) -> str:
     if not isinstance(value, str):
         raise UnsupportedTemplateError(f"{name}: expected str, got {type(value).__name__}")
+    if len(value) > MAX_RENDER_VALUE_LEN:
+        raise UnsupportedTemplateError(f"{name}: input exceeds {MAX_RENDER_VALUE_LEN} chars")
     return value
 
 
@@ -111,7 +122,9 @@ def _filter_b64decode(value: Any) -> str:
         #     render_failed audit boundary.
         #   - UnicodeDecodeError — the final .decode("utf-8") on the
         #     decoded bytes; covers binary payloads that aren't valid UTF-8.
-        raise TemplateRenderError(f"b64decode: invalid input: {e}") from None
+        # Type name only: the exception text quotes the offending character
+        # and its offset, which is secret material.
+        raise TemplateRenderError(f"b64decode: invalid input ({type(e).__name__})") from None
 
 
 def _filter_sha256(value: Any) -> str:
@@ -494,6 +507,10 @@ class KowTemplate:
 
         try:
             ast = _SHARED_ENV.parse(source)
+            _AstValidator(self._allowed_vars).visit(ast)
+            # Compile with the same env so filters and globals resolve
+            # against our whitelist.
+            self._template = _SHARED_ENV.from_string(source)
         except jinja2.TemplateSyntaxError as e:
             # Re-raise as our own type so pydantic surfaces it through
             # ValidationError without leaking Jinja2-specific class names
@@ -501,17 +518,16 @@ class KowTemplate:
             raise UnsupportedTemplateError(
                 f"template parse error at line {e.lineno}: {e.message}"
             ) from None
-
-        _AstValidator(self._allowed_vars).visit(ast)
-
-        # Compile to a runnable Template. We use the same env (so filters
-        # and globals are resolved against our whitelist).
-        try:
-            self._template = _SHARED_ENV.from_string(source)
-        except jinja2.TemplateSyntaxError as e:
-            # Should be unreachable — parse() above would have caught it —
-            # but defensive.
-            raise UnsupportedTemplateError(f"template compile error: {e.message}") from None
+        except UnsupportedTemplateError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            # Inputs under MAX_TEMPLATE_SOURCE_LEN still crash parse, the AST
+            # walk or compile: deep nesting (RecursionError, SyntaxError) and
+            # oversized literals (a 3600-digit hex int makes repr() raise
+            # ValueError). Surface all of it as a config error, not a crash.
+            raise UnsupportedTemplateError(
+                f"template rejected ({type(e).__name__}); simplify the expression"
+            ) from None
 
     @property
     def source(self) -> str:
@@ -555,7 +571,7 @@ class KowTemplate:
                 )
 
         try:
-            return self._template.render(**variables)
+            rendered = self._template.render(**variables)
         except UnsupportedTemplateError as e:
             # filter/function impls raise UnsupportedTemplateError
             # for type/shape violations at render time. Convert here so the
@@ -568,7 +584,12 @@ class KowTemplate:
         except TemplateRenderError:
             raise
         except jinja2.TemplateError as e:
-            raise TemplateRenderError(f"render failed: {type(e).__name__}: {e}") from None
+            raise TemplateRenderError(f"render failed: {type(e).__name__}") from None
         except Exception as e:
             # Catch-all so a buggy filter doesn't crash the proxy worker.
-            raise TemplateRenderError(f"render failed: {type(e).__name__}: {e}") from None
+            # Type name only: exception text can quote secret characters and
+            # offsets (UnicodeEncodeError on a lone surrogate, for one).
+            raise TemplateRenderError(f"render failed: {type(e).__name__}") from None
+        if len(rendered) > MAX_RENDER_VALUE_LEN:
+            raise TemplateRenderError(f"render failed: output exceeds {MAX_RENDER_VALUE_LEN} chars")
+        return rendered

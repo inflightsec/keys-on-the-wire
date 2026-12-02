@@ -17,8 +17,9 @@
 # wheel only declares mitmproxy>=11.0 an end user's pip picks 6.5.5 anyway. It
 # would have greened the scanners without making one install safer.
 #
-# Drop all seven when a mitmproxy release allows tornado>=6.5.6 and a regen
-# pulls it.
+# Drop all TEN when a mitmproxy release allows tornado>=6.5.9 and a regen
+# pulls it. (Was seven; three more landed 2026-10 — the treadmill turns
+# monthly while the cap stands. Checked 2026-10-11: 12.2.3 is still latest.)
 
 [[IgnoredVulns]]
 id = "GHSA-cx3h-4qpv-8hc9"
@@ -49,6 +50,18 @@ reason = "tornado urlencoded parse_qs event-loop stall, CVSS 7.5 availability-on
 [[IgnoredVulns]]
 id = "GHSA-8423-8fgw-73vq"
 reason = "tornado multipart split() memory-amplification DoS, CVSS 4.0; transitive via mitmproxy, not on AVP's request path; fix (6.5.8) blocked by mitmproxy's tornado<=6.5.5 pin"
+
+[[IgnoredVulns]]
+id = "GHSA-c2m8-h5v5-343r"
+reason = "tornado StaticFileHandler symlink path traversal, CVSS 8.2; needs a tornado static-file server, kow starts none (no tornado import in src/); fix (6.5.9) blocked by mitmproxy's tornado<=6.5.5 pin"
+
+[[IgnoredVulns]]
+id = "GHSA-chx6-46f5-w4vp"
+reason = "tornado CurlAsyncHTTPClient decompression bomb, CVSS 7.5; kow's egress is its own pinned stdlib transport, never tornado's curl client; fix (6.5.9) blocked by mitmproxy's tornado<=6.5.5 pin"
+
+[[IgnoredVulns]]
+id = "GHSA-3hv7-mjh2-fv65"
+reason = "tornado unbounded query-string arg count DoS, CVSS 5.3; needs a tornado-served endpoint, kow serves none; fix (6.5.9) blocked by mitmproxy's tornado<=6.5.5 pin"
 
 [[IgnoredVulns]]
 id = "GHSA-wwv5-g3v4-889x"
@@ -93,3 +106,30 @@ reason = "cryptography X.509 name-constraint wildcard bypass; N/A (AVP never ver
 [[IgnoredVulns]]
 id = "GHSA-6hr6-w5qg-qmwg"
 reason = "h2 HTTP request smuggling (duplicate Host on HTTP/2->1.1 downgrade), CVSS 5.3, transitive via mitmproxy; needs an untrusted HTTP/2 client (AVP's client is the local trusted agent); fix (4.4.1) blocked by mitmproxy 12.2.3's exact h2==4.3.0 pin"
+
+# --- tornado 6.5.10: the SAME wall, one rung up (added 2026-12-02) ----------
+# The 2026-11-25 cooldown regen pulled mitmproxy 12.2.3 -> 12.3.1, which lifted
+# the tornado cap from <=6.5.5 to <=6.5.10 and cleared every tornado advisory
+# waived above. Four NEW ones replaced them, and mitmproxy 12.3.1's
+# `Requires-Dist: tornado<=6.5.10,>=6.5.0` (checked on PyPI 2026-12-02) still
+# blocks the fix, which is tornado 6.6 (6.6.1 for the triple-slash one).
+# Exposure is unchanged: tornado arrives only via mitmproxy's web UI stack,
+# src/ imports neither tornado nor mitmweb, and kow never starts mitmweb, so
+# none of these four have a reachable code path here. Two need a tornado
+# RedirectHandler, two need a tornado HTTP server. Drop all four when a
+# mitmproxy release allows tornado>=6.6 and a regen pulls it.
+[[IgnoredVulns]]
+id = "GHSA-r4j5-9xpp-3985"
+reason = "tornado HTTP/1.1 chunked-body event-loop blocking and ~20x memory amplification, availability-only; transitive via mitmproxy, kow serves no tornado endpoint; fix (6.6) blocked by mitmproxy 12.3.1's tornado<=6.5.10 pin"
+
+[[IgnoredVulns]]
+id = "GHSA-pcg2-g6cj-q92c"
+reason = "tornado header-parser quadratic CPU on obsolete line folding, CVSS 5.3 availability-only; transitive via mitmproxy, kow serves no tornado endpoint; fix (6.6) blocked by mitmproxy 12.3.1's tornado<=6.5.10 pin"
+
+[[IgnoredVulns]]
+id = "GHSA-pw9p-v7r6-gx4p"
+reason = "tornado RedirectHandler open redirect via protocol-relative URLs, CVSS 4.0; needs a tornado RedirectHandler, kow registers none; fix (6.6) blocked by mitmproxy 12.3.1's tornado<=6.5.10 pin"
+
+[[IgnoredVulns]]
+id = "GHSA-5cjw-f85j-cv6r"
+reason = "tornado RedirectHandler open redirect via triple-slash paths, CVSS 3.1; needs a tornado RedirectHandler, kow registers none; fix (6.6.1) blocked by mitmproxy 12.3.1's tornado<=6.5.10 pin"

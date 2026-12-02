@@ -117,6 +117,63 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: pytest -m attacks -q --strict-markers --strict-config
 
+  e2e-openssh:
+    # ADR-0053 amendment. The SSH oracle's protocol tests assert what we
+    # believe OpenSSH does; this job removes the belief by driving a real
+    # sshd + ssh client. It exists because the first forwarded-session gate
+    # read the forwarding flag off the matched session-bind — which passes
+    # every hand-written protocol test and still lets `ssh -A` through,
+    # because OpenSSH marks the forwarding CONNECTION while the remote
+    # relays its own bind with the flag false.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install hash-pinned dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --require-hashes --only-binary :all: -r requirements-dev.lock
+          pip install --no-deps -e .
+
+      - name: Confirm OpenSSH is present
+        # A silent skip here would turn the forwarding gate's only real-world
+        # check into a green no-op, so assert the binaries exist first.
+        run: |
+          set -euo pipefail
+          command -v ssh
+          test -x /usr/sbin/sshd || command -v sshd
+
+      - name: SSH oracle against real OpenSSH
+        env:
+          KOW_SSH_E2E: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        # One run, and a skip is a FAILURE here: the skipif guard exists for
+        # laptops without OpenSSH, not for CI, where a silent skip would turn
+        # the forwarding gate's only real-world check into a green no-op.
+        run: |
+          set -euo pipefail
+          pytest -m openssh_e2e -q --strict-markers --strict-config \
+            | tee /tmp/openssh-e2e.log
+          if grep -qiE "no tests ran|[0-9]+ skipped" /tmp/openssh-e2e.log; then
+            echo "::error::openssh e2e tests were skipped in CI"; exit 1
+          fi
+
   e2e-docker:
     # End-to-end test: build the image, stand up the proxy + an echo
     # upstream, prove the placeholder→real substitution happens on the
@@ -316,6 +373,12 @@ jobs:
         #   GHSA-8423-8fgw-73vq  tornado multipart memory amplification, CVSS 4.0.
         #   GHSA-wwv5-g3v4-889x  tornado set_cookie kwargs attribute injection,
         #                        CVSS 4.0; AVP calls no tornado set_cookie.
+        #   GHSA-c2m8-h5v5-343r  tornado StaticFileHandler symlink traversal,
+        #                        CVSS 8.2; kow starts no tornado server.
+        #   GHSA-chx6-46f5-w4vp  tornado curl-client decompression bomb, CVSS 7.5;
+        #                        kow never uses tornado's HTTP client.
+        #   GHSA-3hv7-mjh2-fv65  tornado query-string arg-count DoS, CVSS 5.3;
+        #                        kow serves no tornado endpoint.
         #   GHSA-6v7p-g79w-8964  msgpack OOB read; AVP unpacks no untrusted msgpack.
         #   PYSEC-2026-3552/3/4  cryptography X.509-verify + PKCS#7-decrypt CVEs;
         #                        N/A, AVP only loads a PEM key + signs RS256/ES256
@@ -339,11 +402,18 @@ jobs:
           --ignore-vuln GHSA-mpf4-983q-p7j4
           --ignore-vuln GHSA-8423-8fgw-73vq
           --ignore-vuln GHSA-wwv5-g3v4-889x
+          --ignore-vuln GHSA-c2m8-h5v5-343r
+          --ignore-vuln GHSA-chx6-46f5-w4vp
+          --ignore-vuln GHSA-3hv7-mjh2-fv65
           --ignore-vuln GHSA-6v7p-g79w-8964
           --ignore-vuln PYSEC-2026-3552
           --ignore-vuln PYSEC-2026-3553
           --ignore-vuln PYSEC-2026-3554
           --ignore-vuln GHSA-6hr6-w5qg-qmwg
+          --ignore-vuln GHSA-r4j5-9xpp-3985
+          --ignore-vuln GHSA-pcg2-g6cj-q92c
+          --ignore-vuln GHSA-pw9p-v7r6-gx4p
+          --ignore-vuln GHSA-5cjw-f85j-cv6r
 
       - name: Audit dev lockfile
         # Dev-only CVEs (ruff, pytest, mypy) aren't shipped to users, but
@@ -362,11 +432,18 @@ jobs:
           --ignore-vuln GHSA-mpf4-983q-p7j4
           --ignore-vuln GHSA-8423-8fgw-73vq
           --ignore-vuln GHSA-wwv5-g3v4-889x
+          --ignore-vuln GHSA-c2m8-h5v5-343r
+          --ignore-vuln GHSA-chx6-46f5-w4vp
+          --ignore-vuln GHSA-3hv7-mjh2-fv65
           --ignore-vuln GHSA-6v7p-g79w-8964
           --ignore-vuln PYSEC-2026-3552
           --ignore-vuln PYSEC-2026-3553
           --ignore-vuln PYSEC-2026-3554
           --ignore-vuln GHSA-6hr6-w5qg-qmwg
+          --ignore-vuln GHSA-r4j5-9xpp-3985
+          --ignore-vuln GHSA-pcg2-g6cj-q92c
+          --ignore-vuln GHSA-pw9p-v7r6-gx4p
+          --ignore-vuln GHSA-5cjw-f85j-cv6r
 
   wheel-smoke:
     # Build the wheel and install it into a fresh venv. Catches the
