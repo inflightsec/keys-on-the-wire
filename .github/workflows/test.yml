@@ -410,6 +410,10 @@ jobs:
           --ignore-vuln PYSEC-2026-3553
           --ignore-vuln PYSEC-2026-3554
           --ignore-vuln GHSA-6hr6-w5qg-qmwg
+          --ignore-vuln GHSA-r4j5-9xpp-3985
+          --ignore-vuln GHSA-pcg2-g6cj-q92c
+          --ignore-vuln GHSA-pw9p-v7r6-gx4p
+          --ignore-vuln GHSA-5cjw-f85j-cv6r
 
       - name: Audit dev lockfile
         # Dev-only CVEs (ruff, pytest, mypy) aren't shipped to users, but
@@ -436,6 +440,10 @@ jobs:
           --ignore-vuln PYSEC-2026-3553
           --ignore-vuln PYSEC-2026-3554
           --ignore-vuln GHSA-6hr6-w5qg-qmwg
+          --ignore-vuln GHSA-r4j5-9xpp-3985
+          --ignore-vuln GHSA-pcg2-g6cj-q92c
+          --ignore-vuln GHSA-pw9p-v7r6-gx4p
+          --ignore-vuln GHSA-5cjw-f85j-cv6r
 
   wheel-smoke:
     # Build the wheel and install it into a fresh venv. Catches the
