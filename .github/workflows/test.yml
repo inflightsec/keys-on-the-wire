@@ -274,50 +274,19 @@ jobs:
       - name: Install uv (faster than pip-compile)
         run: pip install uv
 
-      - name: Re-compile both lockfiles into tempfiles (with 7-day cooldown)
-        run: |
-          # Supply-chain cooldown: refuse any package version released in the
-          # last 7 days. Mirrors the npm/uv ecosystem-wide cooldown pattern.
-          # If a malicious release is published, the 7-day window gives the
-          # community time to detect + yank it before it lands in our lockfile.
-          #
-          # Same Python expression as scripts/check-lockfile-drift.sh — keeps
-          # the CI gate and local pre-commit gate in exact byte agreement.
-          # Time portion hardcoded to 00:00:00 so the cutoff is stable for
-          # ~24h (security property unchanged; rounding only ever makes the
-          # cutoff stricter, never weaker).
-          CUTOFF=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT00:00:00Z"))')
-          echo "Cooldown cutoff: $CUTOFF"
-          uv pip compile --universal --generate-hashes \
-            --exclude-newer "$CUTOFF" \
-            pyproject.toml -o /tmp/requirements.lock.fresh
-          uv pip compile --universal --generate-hashes \
-            --exclude-newer "$CUTOFF" \
-            --extra dev \
-            pyproject.toml -o /tmp/requirements-dev.lock.fresh
-
-      - name: Diff against committed lockfiles
-        run: |
-          # Strip pip-compile header (timestamp + command line vary per run);
-          # only the pinned deps + hashes should match.
-          fail=0
-          for lock in requirements.lock requirements-dev.lock; do
-            sed '/^#/d' "$lock" > "/tmp/${lock}.committed.stripped"
-            sed '/^#/d' "/tmp/${lock}.fresh" > "/tmp/${lock}.fresh.stripped"
-            if ! diff -u "/tmp/${lock}.committed.stripped" "/tmp/${lock}.fresh.stripped"; then
-              echo "::error::${lock} drift detected. Either"
-              echo "::error::(a) pyproject.toml changed without regenerating ${lock}, or"
-              echo "::error::(b) ${lock} pins a version younger than the 7-day cooldown window."
-              fail=1
-            fi
-          done
-          if [ "$fail" -ne 0 ]; then
-            echo "::error::Regenerate locally with:"
-            echo "::error::  CUTOFF=\$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(days=7)).strftime(\"%Y-%m-%dT00:00:00Z\"))')"
-            echo "::error::  uv pip compile --universal --generate-hashes --exclude-newer \"\$CUTOFF\" pyproject.toml -o requirements.lock"
-            echo "::error::  uv pip compile --universal --generate-hashes --exclude-newer \"\$CUTOFF\" --extra dev pyproject.toml -o requirements-dev.lock"
-            exit 1
-          fi
+      - name: Verify pyproject and lockfiles still agree
+        # ADR note 2026-12-06: this used to recompute a 7-day cooldown cutoff
+        # from the CLOCK on every run, so a lockfile that was correct when
+        # committed went red as its dependencies aged past a sliding window.
+        # It failed five times with no code change and cost most of the 1.2.0
+        # release. The cutoff is now READ FROM THE LOCKFILE HEADER, which uv
+        # records, so the check is deterministic: it fails on real
+        # pyproject-vs-lock drift and never merely because time passed.
+        # The cooldown itself is still enforced where the resolution happens,
+        # in scripts/regen-lockfiles.sh, and this script additionally refuses a
+        # recorded cutoff younger than 7 days so it cannot be cheated.
+        # One implementation, shared with the pre-commit hook.
+        run: bash scripts/check-lockfile-drift.sh
 
   audit-lockfile:
     # CVE scan against the committed lockfile. verify-lockfile catches

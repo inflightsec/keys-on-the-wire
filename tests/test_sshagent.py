@@ -591,10 +591,14 @@ def test_e2e_disallowed_uid_gets_closed(tmp_path: Path) -> None:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(5.0)
         sock.connect(spec.socket_path)
-        sock.sendall(put_uint32(1) + bytes([SSH_AGENTC_REQUEST_IDENTITIES]))
-        # Clean EOF or RST are both "dropped, nothing served" — the assertion
-        # is that no protocol byte ever comes back.
-        with contextlib.suppress(ConnectionResetError):
+        # Clean EOF, RST, or a broken pipe on the WRITE are all the same
+        # outcome: dropped, nothing served. The assertion is that no protocol
+        # byte ever comes back. BrokenPipeError means the server closed before
+        # our request even landed, which is a stronger form of the same result,
+        # so it is suppressed rather than treated as a failure. Timing-only:
+        # this passed locally and failed on a GitHub runner on 2026-12-06.
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            sock.sendall(put_uint32(1) + bytes([SSH_AGENTC_REQUEST_IDENTITIES]))
             assert sock.recv(1) == b""
         sock.close()
     finally:
