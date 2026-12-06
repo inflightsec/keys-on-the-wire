@@ -17,18 +17,44 @@ fi
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# Cooldown cutoff: midnight UTC of 7 days ago. The time portion is
-# rounded to 00:00:00 so the cutoff is stable for ~24h — a regen at
-# 20:07 and a pre-commit re-run at 20:09 produce identical resolutions.
-# The per-second variant flapped on any commit that crossed a package's
-# release minute. Security property ("don't install anything younger
-# than ~7 days") unchanged; rounding down to midnight only ever makes
-# the cutoff stricter, never weaker.
-# `date -d` is GNU-only; BSD date on macOS doesn't accept it. Python's
-# datetime is in every supported Python version and produces identical
-# ISO-8601 output across platforms.
-CUTOFF=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT00:00:00Z"))')
-echo "Cooldown cutoff: $CUTOFF"
+# Cutoff comes from the LOCKFILE, not from the clock. This check used to
+# recompute "now minus 7 days" on every run, which made a lockfile that was
+# correct when committed rot as its dependencies aged past a sliding window:
+# the job failed five times with no code change, and cost most of the 1.2.0
+# release. The cooldown is a property of the RESOLUTION, so it belongs where
+# the resolution happens (scripts/regen-lockfiles.sh), and this check's job is
+# only to prove pyproject.toml and the lockfiles still agree.
+#
+# uv records the exact cutoff in each lockfile header, so re-compiling with
+# that same cutoff is deterministic: it drifts when pyproject.toml changes,
+# and never merely because time passed.
+CUTOFF=""
+for lock in requirements.lock requirements-dev.lock; do
+    c=$(grep -oE -- '--exclude-newer [0-9T:Z-]+' "$lock" | head -1 | awk '{print $2}')
+    if [ -z "$c" ]; then
+        echo "FAIL: $lock records no --exclude-newer cutoff in its header."
+        echo "Regenerate it: bash scripts/regen-lockfiles.sh"
+        exit 1
+    fi
+    if [ -n "$CUTOFF" ] && [ "$c" != "$CUTOFF" ]; then
+        echo "FAIL: the two lockfiles record different cutoffs ($CUTOFF vs $c)."
+        echo "They must be generated together: bash scripts/regen-lockfiles.sh"
+        exit 1
+    fi
+    CUTOFF="$c"
+done
+echo "Recorded cooldown cutoff: $CUTOFF"
+
+# The security property still has to hold: whoever generated these locks must
+# not have resolved against packages younger than the cooldown. A recorded
+# cutoff only ever gets older as time passes, so this rejects a cheated or
+# future-dated cutoff without ever failing just because days went by.
+NEWEST_ALLOWED=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT00:00:00Z"))')
+if [ "$CUTOFF" \> "$NEWEST_ALLOWED" ]; then
+    echo "FAIL: recorded cutoff $CUTOFF is newer than $NEWEST_ALLOWED,"
+    echo "so these lockfiles were resolved inside the 7-day cooldown window."
+    exit 1
+fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -62,9 +88,10 @@ if [ "$fail" -ne 0 ]; then
     # which buries the fix under unrelated output.
     cat <<EOF
 
-Lockfile drift detected. Either:
-  (a) pyproject.toml changed without regenerating the lockfile, or
-  (b) the lockfile pins a version younger than the 7-day cooldown.
+Lockfile drift detected: pyproject.toml and the lockfile no longer agree.
+
+This is now a REAL drift. The cutoff is read from the lockfile header, so this
+check no longer fails merely because the 7-day window slid forward.
 
 Fix:
 
