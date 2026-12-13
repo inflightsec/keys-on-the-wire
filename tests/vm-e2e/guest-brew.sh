@@ -147,7 +147,12 @@ for _ in $(seq 1 30); do
   curl -s -o /dev/null --max-time 2 -x "http://127.0.0.1:$PROXY_PORT" http://healthz.kow.invalid/healthz && break
   sleep 1
 done
-"$PY" - <<'PY' >/dev/null 2>&1 &
+# The echo server's output used to go to /dev/null, which made a failed bind
+# (port already taken on the runner) indistinguishable from a proxy denial and
+# from a proxy 502: all three ended as an empty SEEN and the same message,
+# "upstream saw nothing". Keep its log, and prove it is actually listening
+# before sending the request that the assertion depends on.
+"$PY" - <<'PY' >"$WORK/upstream.log" 2>&1 &
 import http.server, json
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -156,12 +161,45 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self,*a): pass
 http.server.HTTPServer(("127.0.0.1",8094),H).serve_forever()
 PY
-sleep 2
-SEEN=$(curl -s --max-time 10 -x "http://127.0.0.1:$PROXY_PORT" -H "Authorization: Bearer ${PLACEHOLDER}" \
-        http://127.0.0.1:8094/ | "$PY" -c 'import sys,json;print(json.load(sys.stdin)["auth"])' 2>/dev/null)
+UPSTREAM_PID=$!
+UPSTREAM_UP=0
+for _ in $(seq 1 20); do
+  if curl -sS -o /dev/null --max-time 2 --noproxy '*' "http://127.0.0.1:8094/" ; then UPSTREAM_UP=1; break; fi
+  sleep 1
+done
+if [ "$UPSTREAM_UP" = "1" ]; then
+  ok "test upstream is listening on 127.0.0.1:8094"
+else
+  bad "test upstream never came up on 127.0.0.1:8094 — this is the HARNESS, not kow"
+  echo "    upstream log:"; sed 's/^/      /' "$WORK/upstream.log" || true
+fi
+# Capture the transport result separately from the JSON parse, so a non-2xx
+# answer from the proxy (a denial, or a 502 because it could not reach the
+# upstream) is reported as itself instead of silently becoming "nothing".
+HTTP_CODE=$(curl -sS --max-time 10 -x "http://127.0.0.1:$PROXY_PORT" \
+  -H "Authorization: Bearer ${PLACEHOLDER}" \
+  -o "$WORK/upstream-body.json" -w '%{http_code}' \
+  http://127.0.0.1:8094/ 2>"$WORK/curl.err") || CURL_RC=$?
+CURL_RC="${CURL_RC:-0}"
+SEEN=$("$PY" -c 'import sys,json;print(json.load(open(sys.argv[1]))["auth"])' "$WORK/upstream-body.json" 2>"$WORK/parse.err") || true
 if [ "$SEEN" = "Bearer ${REAL_SECRET}" ]; then ok "brew-installed kow swapped the real secret"
 elif [ "$SEEN" = "Bearer ${PLACEHOLDER}" ]; then bad "no substitution: upstream saw the placeholder unchanged"
-elif [ -z "$SEEN" ]; then bad "upstream saw nothing (request did not complete)"
+elif [ -z "$SEEN" ]; then
+  # Say WHICH of the three it was. Body bytes are never printed: on a partial
+  # substitution the body IS the secret, and these logs are public.
+  bad "upstream saw nothing — curl rc=$CURL_RC http=$HTTP_CODE body=$(wc -c <"$WORK/upstream-body.json" | tr -d ' ') bytes"
+  echo "    curl stderr:";   sed 's/^/      /' "$WORK/curl.err"  2>/dev/null || true
+  echo "    json parse err:"; sed 's/^/      /' "$WORK/parse.err" 2>/dev/null || true
+  echo "    proxy log (last 15):"; tail -15 "$WORK/proxy.log" 2>/dev/null | sed 's/^/      /' || true
+  echo "    audit decisions:"
+  # The audit trail records the gate's verdict, which separates "denied" from
+  # "never reached the gate" without guessing.
+  "$PY" -c 'import json,sys
+for ln in open(sys.argv[1]):
+    try: e=json.loads(ln)
+    except Exception: continue
+    print("      ", {k: e.get(k) for k in ("event","decision","destination","matched_binding","reason","status") if k in e})' \
+    "$WORK/state/audit.jsonl" 2>/dev/null || echo "      (no audit file at $WORK/state/audit.jsonl)"
 # Never echo the observed value: on a partial-substitution failure it IS the
 # secret, and CI logs are public.
 else bad "upstream saw an unexpected value (${#SEEN} bytes, withheld)"; fi
