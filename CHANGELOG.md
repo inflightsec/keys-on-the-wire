@@ -6,9 +6,71 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.2.0], 2026-11-09
+
+### Added
+
+- **SSH signing oracle** (experimental, Linux-only, opt-in) — [ADR-0053](docs/adrs/ADR-0053-ssh-agent-signing-oracle.md). kow speaks the SSH agent protocol and signs challenges with vault-held keys, so the caller never holds the private key. A verified `session-bind@openssh.com` proof pins each session to per-binding host keys, and a forwarded agent connection is refused unless the binding opts in (see Security below). Refuses to start without `SO_PEERCRED` (macOS).
+- **Vault notes that shadow a file binding now warn at load**, loudly when the note downgrades a richer injector to static header substitution.
+- **Request-splitting guard on note-settable text.** Unicode break characters in `header`, `format` or the secret value are refused fail-closed (NEL/LS/PS, not just CRLF), and header names must be valid RFC 7230 tokens.
+- **`kow secret add --stdin-raw`** reads stdin byte for byte, keeping the trailing newline a PEM needs. `--stdin` strips it, which silently truncated multi-line credentials to their first line.
+- **The macOS Keychain can hold a multi-line secret** ([ADR-0051](docs/adrs/ADR-0051-keychain-helper-transmit-path.md)). `use_helper: require` routes operations through the signed `kow-keyd` helper, which sends raw bytes instead of using `security -i`, whose line protocol ends at a newline. Transport only, **not access control**. Default `off`; **turning it on is a migration**, since items written by `security(1)` must be re-added. See [docs/keychain-helper.md](docs/keychain-helper.md).
+- **Google service-account credentials, brokered** ([ADR-0050](docs/adrs/ADR-0050-gcp-service-account-credentials.md)). The `gcp_service_account` injector mints via `impersonate` (default, so **no service-account key exists anywhere**), `jwt_bearer_grant` or `self_signed_jwt`. An opt-in loopback ADC endpoint lets Google libraries, `gcloud` and Terraform work unchanged; it serves the placeholder, never a real credential. Limits: any local process can fetch that placeholder, client-side caching delays revocation, and gRPC transports are unmeasured. See [docs/gcp-service-account.md](docs/gcp-service-account.md).
+
 ### Changed
 
-- **Bundled Claude Code plugin/skill renamed `avp` → `kow`** — plugin `kow@keys-on-the-wire`, invoke `/kow:kow`, skill dir `skills/kow/`. Completes the marketplace-migration piece [ADR-0045](docs/adrs/ADR-0045-rename-keys-on-the-wire.md) deferred (safe now: no existing installs). The `avp-binding` note marker, the `avp-PLACEHOLDER-` prefix, and the on-disk paths still keep their names until 2.0.0.
+- **Audit contract v6**, carrying the SSH oracle's three new event types (`ssh_session_bound`, `ssh_sign_allowed`, `ssh_sign_denied`). Each signing verdict reports `forwarded` as a plain boolean — connection-scoped, never null — alongside the deny reason `forwarded_session_refused`. Key material never appears; keys are named by SHA256 fingerprint. No existing field was removed or renamed, so a v4 consumer keeps parsing.
+- **New placeholders use the `kow-PLACEHOLDER-` prefix.** Derived placeholders still emit `avp-`, because flipping them would stop injection for every already-written env file until `kow env` was re-run. Both are accepted on read, so existing notes stay valid and must not be edited. Derivation flips in 2.0.0 with a migration. See the [ADR-0045](docs/adrs/ADR-0045-rename-keys-on-the-wire.md) amendment.
+
+### Fixed
+
+- **Correction: `kow-keyd` does not make an item kow-only, and the 1.1.1 entry claiming so is wrong.** The helper has no caller authentication, so any process running as the operator can read the secret. The Keychain backend's boundary is the macOS user account ([ADR-0046](docs/adrs/ADR-0046-macos-keychain-backend.md)); run kow in its own account ([docs/macos-isolation.md](docs/macos-isolation.md)).
+- **Correction: off Google infrastructure, `impersonate` with `source: adc` is not safer, and ADR-0050 said it was.** ADC resolves to a plaintext file holding a long-lived **user** refresh token. It is the keyless answer on GCE, GKE and Cloud Run; elsewhere, use a seat key.
+- **`kow-keyd set` updates in place** rather than delete-then-add, which could leave the keychain holding no value at all.
+- **macOS e2e substitution assertions never reached the proxy.** curl has treated localhost as implicit no-proxy since 7.86, so the requests went direct and the unchanged placeholder looked like a substitution failure. Now passes `--noproxy ""`.
+
+### Security
+
+- **kow refuses to sign on a forwarded SSH agent connection** ([ADR-0053 amendment](docs/adrs/ADR-0053-ssh-agent-signing-oracle.md)). Agent forwarding hands the far end of an SSH session the right to use your agent. If kow's socket is forwarded — `ssh -A`, `ForwardAgent yes`, or a desktop tool doing it unasked ([the 2026-11 ChatGPT Desktop report](https://news.ycombinator.com/item?id=50422628)) — the remote machine can ask kow for signatures covering every host that binding pinned. Host-key pinning bounds *where* a signature may go; on a forwarded socket nothing bounds *who is asking*, and `allowed_uids` stops describing the requester.
+
+  kow latches a per-connection flag when any verified session-bind on an agent connection declares itself a forwarding binding, then refuses to sign on that connection. The per-binding `allow_forwarded_sessions` (**default false**) is the deliberate opt-in; every signature taken that way audits `forwarded: true` and logs a warning. `ProxyJump` does not need it, because it authenticates each hop from the local agent and never forwards the socket — pin each hop's host key instead.
+
+  The check has to be connection-scoped. The flag marks the connection OpenSSH opens to serve the forward, while the remote's own ssh relays its session-bind with the flag `false` because it believes it is authenticating. Reading the flag off the matched session therefore misses the attack entirely.
+
+  Scope of the claim: this stops *cooperative* forwarders, which is the reported attack class — the tools involved shell out to stock OpenSSH and so mark the connection. A hostile process already running at an allowed uid can relay the socket without ever sending a forwarding bind. That is the same-uid attacker kow has always documented as out of scope (`docs/architecture.md` T-3), and the host pin still confines it to pinned destinations.
+
+## [1.1.1], 2026-08-28
+
+Re-release of 1.1.0 under a new number. The 1.1.0 files were deleted from PyPI
+after upload, and PyPI permanently forbids reusing a filename from a deleted
+release, so 1.1.0 can never be published there. It is withdrawn; use 1.1.1.
+Contents are identical apart from the version and this note.
+
+### Added
+
+- **`kow-keyd` — a signed helper that scopes macOS Keychain access to kow, not to the interpreter.** A Python-API keychain read makes the ACL identity the *whole interpreter*, so any script running under that Python could read the item silently. The helper moves the ACL identity to a dedicated signed binary, which is what makes "only kow can read this item" enforceable rather than aspirational. This closes the gap documented in the earlier Keychain research: without a signed helper the boundary degrades to "anything running as that user".
+- **Policy advisory for unscoped binding methods ([ADR-0047](docs/adrs/ADR-0047-destination-policy-defaults.md)).** A binding that omits `methods:` is permissive, and now says so once: a new `policy_advisory` audit event carries reason `binding_methods_unscoped` plus the request `method`. It is advisory, never blocking, and lives in its **own event type** so advisories can never inflate `inject_decision` counts in an operator's dashboards. The bundled skill writes `methods:` explicitly on every new binding, so newly-created bindings are scoped by construction; existing bindings are untouched.
+- **CI-gated adversarial attack gallery ([ADR-0043](docs/adrs/ADR-0043-adversarial-attack-gallery.md)).** Exfiltration attempts are pinned as regression tests, so a defeated attack cannot quietly come back.
+- **Eight-leg VM end-to-end suite (`tests/vm-e2e/`).** Builds one disposable Debian VM and drives the documented install paths through it: systemd, real TLS interception, Docker, rootless, a mock-PyPI install, the README's own steps, and setup. A companion macOS runner covers launchd and Homebrew on both architectures. This is the gate that catches undocumented prerequisites four documentation sweeps had missed.
+
+### Changed
+
+- **Audit contract v3 → v4.** Operators parsing the audit stream should read the upgrade note below.
+- **In-repo rename completed: the Python package is now `src/kow/`.** Canonical paths become `/etc/kow`, `/var/lib/kow`, `/var/log/kow`, `kow.service`, `healthz.kow.invalid`, `~/.config/kow/env`, service users `kow` / `_kow`. **Every one has a legacy fallback** via `src/kow/_paths.py`, which prefers the kow path and falls back only when the legacy path is the one that exists, so an existing deployment upgrades with no required changes. `kow setup` adopts a pre-rename layout and its service account rather than laying a second tree beside it. Both healthz hostnames answer.
+- **`Secret` newtype for credential values.** An opaque wrapper with redacted `__repr__`/`__str__`/`__format__`, unpicklable and uncopyable, with `.reveal()` as the only way out. Threading it through the backends and injectors made the type checker enumerate every plaintext boundary in the codebase, which is the point. It also surfaced a live leak on the way: a dataclass in the derived-token cache was printing a refresh token in its auto-generated `__repr__`.
+- **Denial taxonomy (`src/kow/denials.py`).** Twenty distinct hardcoded wire messages across nine files collapse into one `DenialError` hierarchy with a wire-stable `client_message` and a local-only `operator_detail`. Every message is now pinned byte-for-byte by tests; there were none before.
+- **Header-index fast path on the hot request path.** Placeholder matching previously walked every secret on every request. An index built at the binding-publish point, plus a marker fast-reject, takes a 1000-secret config from 1326 µs to 101 µs per request, a 13× improvement; the miss path improves similarly.
+- **Bundled Claude Code plugin/skill renamed `avp` → `kow`** — plugin `kow@keys-on-the-wire`, invoke `/kow:kow`, skill dir `skills/kow/`. Completes the marketplace-migration piece [ADR-0045](docs/adrs/ADR-0045-rename-keys-on-the-wire.md) deferred. The `avp-binding` note marker, the `avp-PLACEHOLDER-` prefix, and the on-disk paths still keep their names until 2.0.0.
+- **Docs.** README restructured and trimmed by roughly a third, with detail pushed into the guides it duplicated; `NOTICE` now names keys-on-the-wire and records the agent-vault-proxy/MIT provenance through 0.9.0. macOS CI moved from `macos-13` to `macos-15`.
+
+### Fixed
+
+- **macOS install and test reliability.** Identity creation no longer hangs in headless environments; `security` invocations carry timeouts so CI cannot hang on a locked keychain; timeout errors now name the unlock fix rather than only reporting "locked"; Intel-only paths in the macOS install doc are corrected, and the macOS e2e suite runs on any Mac with tiered unprivileged and system legs plus full teardown.
+
+### Upgrade notes
+
+- **The audit contract is now `"v":4`.** Three event types join the closed set since 1.0.0: `policy_advisory` (ADR-0047), `tls_passthrough` ([ADR-0026](docs/adrs/ADR-0026-tls-termination-scoping.md), emitted when an unbound destination is tunnelled without being decrypted) and `notes_refreshed` ([ADR-0032](docs/adrs/ADR-0032-periodic-notes-refresh.md), carrying secret names added or removed, never values). A consumer that rejects unknown `type` values should be updated before upgrading. No field on an existing event changed.
+- **No action required for existing deployments.** The old paths, unit name, `avp` and `agent-vault-proxy` commands, `AVP_CONFDIR` and the `avp-PLACEHOLDER-` mint prefix all continue to work; they move to `kow` in 2.0.0.
 
 ## [1.0.0], 2026-08-08
 
@@ -304,14 +366,16 @@ Initial single-operator deployment. Not published publicly.
 - Per-host CA installed at `/etc/agent-vault-proxy/ca.pem`.
 - Pilot bindings: `ANTHROPIC_API_KEY` + `mcp-proxy.anthropic.com` + `*.claude.com`, plus `OPENAI_API_KEY` and per-identity GitHub PATs.
 
-[Unreleased]: https://github.com/inflightsec/agent-vault-proxy/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/inflightsec/agent-vault-proxy/compare/v0.9.0...v1.0.0
-[0.9.0]: https://github.com/inflightsec/agent-vault-proxy/compare/v0.8.0...v0.9.0
-[0.8.0]: https://github.com/inflightsec/agent-vault-proxy/compare/v0.7.0...v0.8.0
-[0.7.0]: https://github.com/inflightsec/agent-vault-proxy/compare/v0.4.3...v0.7.0
-[0.4.3]: https://github.com/inflightsec/agent-vault-proxy/releases/tag/v0.4.3
-[0.4.2]: https://github.com/inflightsec/agent-vault-proxy/releases/tag/v0.4.2
-[0.4.1]: https://github.com/inflightsec/agent-vault-proxy/releases/tag/v0.4.1
-[0.4.0]: https://github.com/inflightsec/agent-vault-proxy/releases/tag/v0.4.0
-[0.2.0]: https://github.com/inflightsec/agent-vault-proxy/releases/tag/v0.2.0
-[0.1.0]: https://github.com/inflightsec/agent-vault-proxy/releases/tag/v0.1.0
+[Unreleased]: https://github.com/inflightsec/keys-on-the-wire/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/inflightsec/keys-on-the-wire/compare/v1.1.1...v1.2.0
+[1.1.1]: https://github.com/inflightsec/keys-on-the-wire/compare/v1.0.0...v1.1.1
+[1.0.0]: https://github.com/inflightsec/keys-on-the-wire/compare/v0.9.0...v1.0.0
+[0.9.0]: https://github.com/inflightsec/keys-on-the-wire/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/inflightsec/keys-on-the-wire/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/inflightsec/keys-on-the-wire/compare/v0.4.3...v0.7.0
+[0.4.3]: https://github.com/inflightsec/keys-on-the-wire/releases/tag/v0.4.3
+[0.4.2]: https://github.com/inflightsec/keys-on-the-wire/releases/tag/v0.4.2
+[0.4.1]: https://github.com/inflightsec/keys-on-the-wire/releases/tag/v0.4.1
+[0.4.0]: https://github.com/inflightsec/keys-on-the-wire/releases/tag/v0.4.0
+[0.2.0]: https://github.com/inflightsec/keys-on-the-wire/releases/tag/v0.2.0
+[0.1.0]: https://github.com/inflightsec/keys-on-the-wire/releases/tag/v0.1.0

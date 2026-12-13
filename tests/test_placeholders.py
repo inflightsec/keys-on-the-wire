@@ -30,7 +30,7 @@ from kow.config import (
     validate_placeholder_invariants,
 )
 from kow.placeholders import (
-    PLACEHOLDER_PREFIX,
+    DERIVE_PREFIX,
     InstallSaltError,
     PlaceholderCollisionError,
     derive_placeholder,
@@ -49,8 +49,10 @@ _SALT_B = b"\x11" * 32
 
 
 def test_derive_placeholder_has_avp_prefix() -> None:
+    # Derivation deliberately still emits `avp-` — see test_rename_backcompat.
+    # Minting is the half that flipped to `kow-`.
     ph = derive_placeholder("ANTHROPIC_API_KEY", _SALT)
-    assert ph.startswith(PLACEHOLDER_PREFIX)
+    assert ph.startswith(DERIVE_PREFIX)
 
 
 def test_derive_placeholder_satisfies_config_invariants() -> None:
@@ -65,7 +67,7 @@ def test_derive_placeholder_satisfies_config_invariants() -> None:
 
 def test_derive_placeholder_tail_is_lowercase_base32_no_padding() -> None:
     ph = derive_placeholder("ANTHROPIC_API_KEY", _SALT)
-    tail = ph[len(PLACEHOLDER_PREFIX) :]
+    tail = ph[len(DERIVE_PREFIX) :]
     # base32 alphabet is A-Z2-7; lowercased -> a-z2-7. No '=' padding.
     assert "=" not in tail
     assert all(c in "abcdefghijklmnopqrstuvwxyz234567" for c in tail), tail
@@ -74,7 +76,7 @@ def test_derive_placeholder_tail_is_lowercase_base32_no_padding() -> None:
 def test_derive_placeholder_tail_has_at_least_104_bits() -> None:
     """>=104 bits of entropy => >=21 base32 chars (21 * 5 = 105 bits)."""
     ph = derive_placeholder("ANTHROPIC_API_KEY", _SALT)
-    tail = ph[len(PLACEHOLDER_PREFIX) :]
+    tail = ph[len(DERIVE_PREFIX) :]
     assert len(tail) >= 21
 
 
@@ -241,10 +243,10 @@ def test_resolve_install_salt_path_prefers_explicit_then_confdir_then_home(
     confdir = tmp_path / "confdir"
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("AVP_CONFDIR", str(confdir))
+    monkeypatch.setenv("KOW_CONFDIR", str(confdir))
     assert resolve_install_salt_path(explicit) == str(explicit)
     assert resolve_install_salt_path(None) == str(confdir / "install-salt")
-    monkeypatch.delenv("AVP_CONFDIR")
+    monkeypatch.delenv("KOW_CONFDIR")
     assert resolve_install_salt_path(None) == str(home / "install-salt")
 
 

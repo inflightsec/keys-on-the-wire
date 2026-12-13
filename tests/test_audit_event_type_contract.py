@@ -42,6 +42,7 @@ _EMIT_SITE_MODULES = [
     _SRC / "_fail_closed.py",
     _SRC / "injectors" / "oauth2_refresh.py",
     _SRC / "injectors" / "body.py",
+    _SRC / "sshagent" / "server.py",
 ]
 
 _TYPE_LITERAL = re.compile(r'"type":\s*"([a-z_]+)"')
@@ -64,6 +65,19 @@ ALLOWED_TOP_LEVEL_FIELDS: dict[str, frozenset[str]] = {
             "method",
             "path",
             "compose",
+            "destination",
+        }
+    ),
+    # ADR-0047 advisory: same minimized shape as inject_decision, minus the
+    # binding/compose bookkeeping an advisory has no opinion about.
+    "policy_advisory": frozenset(
+        {
+            "type",
+            "request_id",
+            "decision",
+            "reason",
+            "secret_name",
+            "method",
             "destination",
         }
     ),
@@ -94,6 +108,42 @@ ALLOWED_TOP_LEVEL_FIELDS: dict[str, frozenset[str]] = {
     # ADR-0032: background notes-refresh changed the bound set. Secret NAMES
     # added/removed only — never values.
     "notes_refreshed": frozenset({"type", "added", "removed"}),
+    # ADR-0053: ssh-agent oracle events. Keys are named by SHA256 fingerprint
+    # only — never a key blob, never signed data, never a signature.
+    "ssh_session_bound": frozenset(
+        {"type", "request_id", "peer_uid", "host_key_fpr", "forwarding"}
+    ),
+    "ssh_sign_allowed": frozenset(
+        {
+            "type",
+            "request_id",
+            "peer_uid",
+            "key_fpr",
+            "binding_name",
+            "reason",
+            "user",
+            "dest_host_key_fpr",
+            "session_bound",
+            # v6 (ADR-0053 amendment): CONNECTION-scoped boolean — did any
+            # verified session-bind on this agent connection declare itself a
+            # forwarding binding. Always present, never null.
+            "forwarded",
+        }
+    ),
+    "ssh_sign_denied": frozenset(
+        {
+            "type",
+            "request_id",
+            "peer_uid",
+            "key_fpr",
+            "binding_name",
+            "reason",
+            "user",
+            "dest_host_key_fpr",
+            "session_bound",
+            "forwarded",
+        }
+    ),
 }
 ALLOWED_DESTINATION_KEYS = frozenset(
     {"host", "port", "path_prefix", "connect_host", "request_host"}
@@ -195,6 +245,17 @@ def test_representative_records_stay_within_field_allowlist() -> None:
             "dest_host": "api.example.com",
             "underlying_reason": "binding_matched",
         },
+        # ADR-0047: maximal advisory record (binding_methods_unscoped carries
+        # `method`).
+        "policy_advisory": {
+            "type": "policy_advisory",
+            "request_id": "r",
+            "decision": "allowed",
+            "reason": "binding_methods_unscoped",
+            "secret_name": "FOO",
+            "method": "POST",
+            "destination": {"host": "api.example.com", "port": 443},
+        },
         "proxy_restart": {"type": "proxy_restart"},
         "upstream_response": {"type": "upstream_response", "request_id": "r", "status": 200},
         "tls_passthrough": {
@@ -207,6 +268,39 @@ def test_representative_records_stay_within_field_allowlist() -> None:
             "added": ["NEW_SECRET"],
             "removed": [],
         },
+        # ADR-0053: maximal ssh oracle records — fingerprints, names, and
+        # verdict metadata only.
+        "ssh_session_bound": {
+            "type": "ssh_session_bound",
+            "request_id": "r",
+            "peer_uid": 1000,
+            "host_key_fpr": "SHA256:abc",
+            "forwarding": False,
+        },
+        "ssh_sign_allowed": {
+            "type": "ssh_sign_allowed",
+            "request_id": "r",
+            "peer_uid": 1000,
+            "key_fpr": "SHA256:abc",
+            "binding_name": "MAINFRAME",
+            "reason": "sign_allowed",
+            "user": "ansible",
+            "dest_host_key_fpr": "SHA256:def",
+            "session_bound": True,
+            "forwarded": False,
+        },
+        "ssh_sign_denied": {
+            "type": "ssh_sign_denied",
+            "request_id": "r",
+            "peer_uid": 1000,
+            "key_fpr": "SHA256:abc",
+            "binding_name": "MAINFRAME",
+            "reason": "forwarded_session_refused",
+            "user": "ansible",
+            "dest_host_key_fpr": "SHA256:def",
+            "session_bound": True,
+            "forwarded": True,
+        },
     }
     assert set(corpus) == set(AUDIT_EVENT_TYPES), "representative corpus must cover every type"
     for t, record in corpus.items():
@@ -217,3 +311,30 @@ def test_representative_records_stay_within_field_allowlist() -> None:
         if isinstance(dest, dict):
             dest_extra = set(dest) - ALLOWED_DESTINATION_KEYS
             assert not dest_extra, f"{t}.destination: keys outside allowlist: {dest_extra}"
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {
+            "type": "policy_advisory",
+            "request_id": "r",
+            "decision": "allowed",
+            "reason": "binding_methods_unscoped",
+            "secret_name": "FOO",
+            "method": "POST",
+            "destination": {"host": "api.example.com", "port": 443},
+        },
+    ],
+)
+def test_adr0047_advisory_records_stay_within_field_allowlist(
+    record: dict[str, object],
+) -> None:
+    record_type = str(record["type"])
+    allowed = ALLOWED_TOP_LEVEL_FIELDS[record_type] | _WRITER_STAMPED
+    extra = set(record) - allowed
+    assert not extra, f"{record_type}: fields outside declared allowlist: {extra}"
+    destination = record.get("destination")
+    assert isinstance(destination, dict)
+    dest_extra = set(destination) - ALLOWED_DESTINATION_KEYS
+    assert not dest_extra, f"inject_decision.destination: keys outside allowlist: {dest_extra}"

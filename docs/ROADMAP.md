@@ -29,6 +29,13 @@ here means "intended, not yet shipped." No dates — priorities, not promises.
   `all` restores full termination ([ADR-0026](adrs/ADR-0026-tls-termination-scoping.md),
   accepted).
 
+- **ssh-agent signing oracle (experimental)** — opt-in top-level `ssh:`
+  section: kow serves the SSH agent protocol (RFC 9987) on a Unix socket and
+  signs userauth challenges with vault-held keys; destination policy via
+  verified `session-bind@openssh.com` against per-binding pinned host keys;
+  `kow env` exports `SSH_AUTH_SOCK`. Ansible integrates with that one env
+  var ([ADR-0053](adrs/ADR-0053-ssh-agent-signing-oracle.md), `proposed`).
+
 ## Planned
 
 ### Security posture
@@ -49,7 +56,7 @@ here means "intended, not yet shipped." No dates — priorities, not promises.
 
 ### Injector types — COMPLETE
 
-All eight injector types ship. Static substitution: `header`, `body`, `multi`, composite
+All nine injector types ship. Static substitution: `header`, `body`, `multi`, composite
 `template + compose`. Network exchange (requestheaders seam): `oauth2_refresh`
 ([ADR-0017](adrs/ADR-0017-oauth2-refresh-injector.md)), `oauth2_client_credentials`, `github_app`
 ([ADR-0030](adrs/ADR-0030-oauth2-cc-github-app-injectors.md)). Request signing (request-hook seam):

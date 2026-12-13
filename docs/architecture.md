@@ -14,6 +14,8 @@
 4. Substitutes placeholder → real secret on the upstream socket
 5. Records the decision in an append-only audit log
 
+Both outcomes of that sequence are drawn in [§4.3 Request lifecycle](#43-request-lifecycle).
+
 Requests whose destinations aren't bound to any secret are forwarded unmodified, the proxy is a transparent intermediary, not a gatekeeper. Destination filtering / network-egress lockdown is **out of scope** and is left to the host's existing firewall.
 
 Scope:
@@ -230,17 +232,44 @@ In `notes`/`both` mode, placeholders are not hand-authored — they are derived 
 avp-PLACEHOLDER-<base32(HMAC-SHA256(install_salt, secret_name))[:21]>
 ```
 
-The salt (32 random bytes, `0600`, rejected if group/other-readable or wrong-owner) is generated once at `kow setup` and stored at `install_salt_path` (default: `$AVP_CONFDIR/install-salt`, else `install-salt` under the daemon's `$HOME` — the `avp`-writable confdir, e.g. `/var/lib/kow/`). It makes placeholders non-precomputable from the secret name alone. The same derivation runs in `kow env` (which writes the agent's `export NAME='<placeholder>'` file) and in the daemon, so both sides agree without a second config. A derived-placeholder **collision** across the secret set is a hard startup failure listing the conflicting names.
+The salt (32 random bytes, `0600`, rejected if group/other-readable or wrong-owner) is generated once at `kow setup` and stored at `install_salt_path` (default: `$KOW_CONFDIR/install-salt`, else `install-salt` under the daemon's `$HOME` — the `kow`-writable confdir, e.g. `/var/lib/kow/`). It makes placeholders non-precomputable from the secret name alone. The same derivation runs in `kow env` (which writes the agent's `export NAME='<placeholder>'` file) and in the daemon, so both sides agree without a second config. A derived-placeholder **collision** across the secret set is a hard startup failure listing the conflicting names.
 
 **Notes-binding marker (`# kow-binding`, ADR-0025):** a note/annotation is parsed as a binding **only when its first non-blank line is exactly `# kow-binding`**. The marker line is stripped and the remainder parses under the normal grammar (bare hostname, or the flat mapping). An unmarked note is a human description — `NoBinding`: it cannot bind, cannot be malformed, and cannot exclude the same secret's file bindings. An unmarked note that *looks* host-shaped (bare FQDN, or a `host:`/`hosts:` line) logs a load-time warning naming the secret and the missing marker. A **marked** note with an empty or unparsable body is `InvalidBinding` — the marker is explicit intent, so errors are loud, fail-closed, and audited. The contract is uniform across sources: BWS notes and the GSM `kow-binding` annotation alike.
 
 A request carrying a placeholder whose secret has **no binding** in its note (including an unmarked note) fails closed and audits `no_binding_in_notes`; a **malformed marked** note audits `invalid_binding_metadata`. Both forward the placeholder verbatim (no real value injected).
 
+**What a note can express — and the misreading to avoid.** `_ALLOWED_NOTE_KEYS` (`notes_binding.py`) is exactly `{host, hosts, header, format, methods, paths, placeholder}`, and any other key fails closed. There is no `inject:`/`type:` key, so **a note expresses static-header injection of one secret and nothing else**. Every other injector — `body`, `oauth2_client_credentials`, `oauth2_refresh`, `github_app`, `sigv4`, `hmac`, `jwt_bearer`, `multi` — is **file source only**.
+
+This distinction is easy to invert, and the failure is expensive in the wrong direction: on 2026-09-20 an operator reading the note grammar as the product's full surface concluded kow could not broker OAuth2 client-credentials at all, when `oauth2_client_credentials` (ADR-0030) had shipped two months earlier. The rule worth stating positively: **notes-first is the default for a one-secret header credential; anything needing two secrets, a token URL, a signature, or a non-header injection point is file source.**
+
+**Migration precedence trap.** Under `binding_source: both` a note **wins over** a file binding for the same secret. Moving a secret from note to file source therefore requires *deleting the note* — leaving it in place silently disables the injector that replaced it.
+
+**Two-part credentials and the Basic assumption.** A note holds one secret, so a two-part credential (`client_id`+`client_secret`, `email:token`) is notes-expressible only when the upstream accepts both parts pre-encoded into one header value, i.e. HTTP Basic. RFC 6749 §2.3.1 requires authorization servers to support Basic, **but that is not evidence about a given server**: one commercial provider's token endpoint answers a valid Basic header with `400 {"code":"invalid_request","message":"client_id was not specified"}`, requiring the credentials in the request body instead. Probe the upstream with one request before choosing the binding shape — fake credentials suffice, since a "missing parameter" error and a "bad credentials" error distinguish the two cases. A wrong choice here produces an inert note that looks correct in the vault. Full decision table: [Troubleshooting](troubleshooting.md).
+
 **Notes host allowlist (`notes_host_allowlist`, ADR-0024).** Opt-in top-level key that bounds where notes/annotation bindings may route: **annotations may only narrow scope, never add a host.** When absent (default), nothing changes. When set, a notes/annotation host outside the list has its binding dropped fail-closed and a request toward it audits the distinct reason `host_not_in_allowlist`. Motive: on GCP, `secretmanager.secrets.update` (edit the `kow-binding` annotation) and `versions.access` (read the value) are independently grantable, so without this an annotation-only writer could route a secret to a host they control (confused deputy). Multi-host notes (ADR-0021) are judged per host — a disallowed host drops only its own fan-out entry. `*.suffix` allowlist entries ride the `allow_wildcard_hosts` opt-in. File `secrets:` bindings are the trusted tier and exempt. IAM hygiene (restricting annotation-write) remains the primary GCP control; this is the structural backstop.
 
-> Listing secrets requires a listable backend (`bws`, `gsm`, `static`, `aws-secrets-manager`). Notes are fetched at configure() time (the binding-policy refresh boundary, analogous to re-reading the file) AND re-resolved in the background every `notes_refresh_seconds` (ADR-0032, default 60s) for vault backends, so a newly-added secret is brokered without a restart; the refresh keeps the warm value/token caches and fails safe (keeps live bindings) if the vault can't be listed. Per-request credential VALUE fetches still honour `cache.ttl_seconds`.
+> Listing secrets requires a listable backend (`bws`, `gsm`, `static`, `aws-secrets-manager`, `keychain`). Notes are fetched at configure() time (the binding-policy refresh boundary, analogous to re-reading the file) AND re-resolved in the background every `notes_refresh_seconds` (ADR-0032, default 60s) for vault backends, so a newly-added secret is brokered without a restart; the refresh keeps the warm value/token caches and fails safe (keeps live bindings) if the vault can't be listed. Per-request credential VALUE fetches still honour `cache.ttl_seconds`.
 
 ### 4.3 Request lifecycle
+
+Two outcomes are worth seeing before the exhaustive trace: a request that gets
+injected, and one that does not. Sources and regeneration: [`docs/diagrams/`](diagrams/).
+
+**Authorized — the placeholder is swapped on the wire.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/kow-injection.dark.png">
+  <img alt="Sequence diagram: the agent sends a placeholder, the binding policy authorizes the destination, the vault is read, the audit record is fsynced, and only then does the real key reach the upstream socket" src="diagrams/kow-injection.light.png">
+</picture>
+
+**Denied by omission — the placeholder is forwarded verbatim (G5).**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/kow-denied.dark.png">
+  <img alt="Sequence diagram: the same placeholder used against POST /gists when the binding allows only GET; kow forwards the placeholder rather than an error and upstream returns its own 401" src="diagrams/kow-denied.light.png">
+</picture>
+
+The full trace, including the `http_connect` hook the diagrams elide:
 
 ```
 1. Agent: CONNECT api.anthropic.com:443 HTTP/1.1
@@ -283,14 +312,29 @@ A request carrying a placeholder whose secret has **no binding** in its note (in
 
 JSONL, append-only via `chattr +a`. One event per line. Every record carries
 `v` — the audit JSON contract version (`AUDIT_CONTRACT_VERSION` in `audit.py`).
-**Current version: 3** (v2 added `binding_source` to `inject_decision` and the
+**Current version: 6** (v2 added `binding_source` to `inject_decision` and the
 `no_binding_in_notes` reason, per ADR-0011; v3 added the `honeytoken_triggered`
-event, per ADR-0019). Bumping this version is a contract change: see hard
-constraint #3 in [`AGENTS.md`](../AGENTS.md).
+event, per ADR-0019; v4 added the `policy_advisory`
+event type, per ADR-0047; v5 added the three ssh-agent oracle events
+`ssh_session_bound` / `ssh_sign_allowed` / `ssh_sign_denied`, per ADR-0053 —
+keys appear as SHA256 fingerprints only, never blobs or signed data; v6 added
+`forwarded` to the two `ssh_sign_*` events plus the deny reason
+`forwarded_session_refused`, per the ADR-0053 amendment). Bumping
+this version is a contract change: see hard constraint #3 in
+[`AGENTS.md`](../AGENTS.md).
+
+**`policy_advisory` (v4).** Advisories get their own event type precisely so
+they never inflate `inject_decision` counts: a consumer counting allowed
+`inject_decision` records as successful injections keeps working unchanged.
+One reason uses it today: `binding_methods_unscoped`, which also carries
+`method`. It is emitted at decision time, before the secret is fetched and
+injected, so an advisory is not the request's final outcome: the request may
+still fail at the execution layer and produce its own terminal
+`inject_decision` with the same `request_id`.
 
 ```json
-{"ts":"2026-05-17T14:32:11.123456+00:00","v":3,"type":"inject_decision","request_id":"01HXY...","decision":"allowed","reason":"binding_matched","secret_name":"ANTHROPIC_API_KEY","binding_source":"bws_notes","destination":{"host":"api.anthropic.com","port":443,"path_prefix":"/v1/messages"}}
-{"ts":"2026-05-17T14:32:11.234567+00:00","v":3,"type":"upstream_response","request_id":"01HXY...","status":200}
+{"ts":"2026-05-17T14:32:11.123456+00:00","v":4,"type":"inject_decision","request_id":"01HXY...","decision":"allowed","reason":"binding_matched","secret_name":"ANTHROPIC_API_KEY","binding_source":"bws_notes","destination":{"host":"api.anthropic.com","port":443,"path_prefix":"/v1/messages"}}
+{"ts":"2026-05-17T14:32:11.234567+00:00","v":4,"type":"upstream_response","request_id":"01HXY...","status":200}
 ```
 
 `binding_source` (`inject_decision` events) records which source supplied the
@@ -305,7 +349,7 @@ Rules:
 - `fail_on_unwritable: true` - disk full / attribute removed / permission flip = proxy returns 503 (G4 + G6)
 - Synchronous `fsync()` after every event, no exceptions. Throughput is bounded by the audit disk's fsync latency, but at the volume a credential broker sees (a few hundred decisions per minute at most) this is well below any threshold worth optimizing.
 - **Never log** header values, request bodies, response bodies, or query strings (Vault-style audit minimization)
-- **Closed event-type set (ADR-0023):** `AUDIT_EVENT_TYPES` in `audit.py` enumerates every `type` the stream may carry; `AuditWriter.emit()` raises on any unlisted type. A new event type cannot ship without a conscious edit there plus no-leak test coverage. The current set is `inject_decision`, `deny`, `token_exchange`, `refresh_token_rotated`, `honeytoken_triggered`, `proxy_restart`, `upstream_response`, `tls_passthrough` (ADR-0026 — a TLS connection tunnelled un-terminated because its destination is unbound; dest host + reason only, never decrypted), and `notes_refreshed` (ADR-0032 — the background refresh changed the bound set; added/removed names only).
+- **Closed event-type set (ADR-0023):** `AUDIT_EVENT_TYPES` in `audit.py` enumerates every `type` the stream may carry; `AuditWriter.emit()` raises on any unlisted type. A new event type cannot ship without a conscious edit there plus no-leak test coverage. The current set is `inject_decision`, `deny`, `token_exchange`, `refresh_token_rotated`, `honeytoken_triggered`, `proxy_restart`, `upstream_response`, `tls_passthrough` (ADR-0026 — a TLS connection tunnelled un-terminated because its destination is unbound; dest host + reason only, never decrypted), `notes_refreshed` (ADR-0032 — the background refresh changed the bound set; added/removed names only), `policy_advisory` (ADR-0047 — a one-time advisory that a binding omits `methods:`; its own type so advisories never inflate `inject_decision` counts), and the ADR-0053 ssh-agent oracle events `ssh_session_bound` (a verified `session-bind@openssh.com`: destination host-key fingerprint + forwarding flag), `ssh_sign_allowed`, and `ssh_sign_denied` (the signing verdict, fsynced before the signature bytes reach the client socket — the G6 analogue; reason taxonomy in `kow/sshagent/policy.py`).
 - Off-host shipping: a separate tailer forwards this stream to a central collector (ADR-0019); the local log stays the fail-closed source of truth and is never in the shipper's failure path
 
 **Reason taxonomy on `inject_decision` events** (use these to filter and alert from the audit stream):
@@ -314,6 +358,7 @@ Rules:
 |---|---|---|
 | `allowed` | `binding_matched` | Header injector substituted the placeholder; substitution is on the wire |
 | `allowed` | `body_binding_matched` | Body injector substituted a placeholder occurrence in the streaming body. Per-secret event; emitted on first match per request, **before** the substituted bytes return to mitmproxy (same G6 ordering as the header path) |
+| `allowed` | `binding_methods_unscoped` | Binding omitted `methods:` and took a mutating verb. Emitted as `policy_advisory`, once per binding+verb per process (ADR-0047) |
 | `denied` | `unmatched_destination` | Host not in any binding, `unmatched_destination_policy: deny` |
 | `denied` | `sni_host_mismatch` | CONNECT host disagrees with request host (TLS-level deception attempt) |
 | `denied` | `ambiguous_placeholder_match` | Two distinct configured placeholders appeared in the same target header — refusal to guess |
@@ -336,13 +381,13 @@ For multi-injector secrets (`inject.type: multi`), each substituted leaf emits i
 **`honeytoken_triggered` event (ADR-0019 §5).** When an `inject_decision` names a secret the operator flagged `honeytoken: true`, the writer emits a second record immediately after it (same synchronous fsync), so a fleet collector can alert on one unambiguous event type. It fires on ANY decision touching the honeytoken — `allowed` or any `denied` reason above — i.e. on any use of the planted placeholder, before any real value moves. Fields are a strict subset of the triggering event; no secret material, header, body, or query string is added.
 
 ```json
-{"ts":"2026-05-17T14:32:11.345678+00:00","v":3,"type":"honeytoken_triggered","request_id":"01HXY...","binding_name":"DECOY_AWS_PROD","dest_host":"s3.amazonaws.com","underlying_reason":"destination_not_in_binding"}
+{"ts":"2026-05-17T14:32:11.345678+00:00","v":4,"type":"honeytoken_triggered","request_id":"01HXY...","binding_name":"DECOY_AWS_PROD","dest_host":"s3.amazonaws.com","underlying_reason":"destination_not_in_binding"}
 ```
 
 ### 4.5 BWS integration
 
 - Dedicated BWS machine account, scoped to one Project containing only the secrets in `bindings.yaml`.
-- Token at `/etc/kow/bws-token`, mode `0440 root:avp` - root owns, `avp` group reads.
+- Token at `/etc/kow/bws-token`, mode `0440 root:kow` - root owns, `kow` group reads.
 - `bitwarden-sdk` Python bindings (in-process), not a shell-out.
 - EU and US regions supported via explicit `api_url` / `identity_url`.
 - Cache: in-memory `OrderedDict` with LRU eviction, TTL 300 s ± 30 s jitter per entry (jitter clamped to `ttl/2`). Capacity bounded by `cache.max_entries` (default 100). A backend failure is not cached (`BackendUnavailableError`): the fetch raises and the request fails closed — the placeholder forwards verbatim, no stale value is served.
@@ -378,7 +423,7 @@ export OPENAI_API_KEY="sk-PLACEHOLDER-01HXY1234567890ABCDEFGHIJ"
 
 | Item | Why |
 |---|---|
-| `User=kow Group=kow`; bws-token `0440 root:avp` | Containment if proxy is exploited |
+| `User=kow Group=kow`; bws-token `0440 root:kow` | Containment if proxy is exploited |
 | `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp`, `PrivateDevices`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `ProtectKernelLogs`, `ProtectHostname`, `ProtectClock` | Standard systemd sandboxing |
 | `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `NoNewPrivileges=yes` | Reduce attack surface |
 | `SystemCallFilter=@system-service ~@privileged ~@resources ~@mount` | Reduce syscalls available |

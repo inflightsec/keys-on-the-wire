@@ -7,6 +7,7 @@ import types
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 
 from mitmproxy import http, tls
 from mitmproxy.addonmanager import Loader
@@ -25,7 +26,9 @@ from kow.config import (
     Config,
     build_backend,
     load_config,
+    resolve_endpoint,
 )
+from kow.credential_endpoint import CredentialEndpoint
 from kow.denials import (
     DestinationNotBoundError,
     SigningStateUnavailableError,
@@ -37,6 +40,7 @@ from kow.handlers import (
     HeaderInjectionHandler,
     NotesActivator,
 )
+from kow.injectors.gcp_service_account import GcpServiceAccountResolver
 from kow.injectors.github_app import GithubAppResolver
 from kow.injectors.hmac_signer import HmacResolver
 from kow.injectors.jwt_bearer import JwtResolver
@@ -45,13 +49,34 @@ from kow.injectors.oauth2_refresh import OauthResolver
 from kow.injectors.sigv4 import Sigv4Resolver
 from kow.matching import git_smart_http_effective_path
 from kow.policy import (
+    Decision,
     HeaderIndex,
     build_header_index,
     decide,
     destination_in_any_binding,
 )
+from kow.sshagent.server import SshAgentServer
 
 _log = logging.getLogger("kow.addon")
+
+
+def _emit_advisory(audit: AuditWriter, event: dict[str, object]) -> bool:
+    """Emit a non-terminal policy advisory. True if it was written.
+
+    Swallows write failures on purpose: an advisory carries no verdict, so a
+    full disk or an unwritable audit must not convert an otherwise-allowed
+    request into a failure. Terminal verdicts keep the strict G6 path in
+    _fail_closed and are unaffected.
+    """
+    try:
+        audit.emit(event)
+    except Exception:  # noqa: BLE001 - advisory is best-effort by contract
+        _log.warning("advisory audit write failed; request unaffected", exc_info=True)
+        return False
+    return True
+
+
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 # mitmproxy loads this addon via SourceFileLoader.exec_module() without registering
 # the module in sys.modules. On Python 3.13 that makes @dataclass's KW_ONLY detection
@@ -133,6 +158,7 @@ class AgentVaultProxyAddon:
             oauth_resolver=OauthResolver(),
             oauth_cc_resolver=Oauth2CcResolver(),
             github_app_resolver=GithubAppResolver(),
+            gcp_sa_resolver=GcpServiceAccountResolver(),
         )
         self._body_handler = BodyInjectionHandler(composite=self._composite)
         # ADR-0027/0028: the computed signing injectors resolve in the `request`
@@ -142,11 +168,21 @@ class AgentVaultProxyAddon:
         self._sigv4_resolver = Sigv4Resolver()
         self._hmac_resolver = HmacResolver()
         self._jwt_resolver = JwtResolver()
+        # (secret, host, verb) triples already advised about an unscoped
+        # binding — keeps the ADR-0047 advisory to one line per config smell.
+        self._unscoped_advised: set[tuple[str, str, str]] = set()
+        self._unscoped_advised_lock = Lock()
         self._notes_activator = NotesActivator()
         # ADR-0032: config path (so the background notes-refresh can re-read it)
         # and the background refresh task handle.
         self._config_path: Path | None = None
         self._refresh_task: asyncio.Task[None] | None = None
+        # ADR-0050: the opt-in ADC credential endpoint. Restarted on every
+        # config load so a changed placeholder or port takes effect.
+        self._credential_endpoint: CredentialEndpoint | None = None
+        # ADR-0053: the opt-in ssh-agent signing oracle. Same lifecycle as
+        # the credential endpoint: restarted on every config load.
+        self._ssh_agent: SshAgentServer | None = None
 
     def load(self, loader: Loader) -> None:
         default = str(_paths.resolve(_paths.LINUX_CONFDIR / "bindings.yaml"))
@@ -221,6 +257,47 @@ class AgentVaultProxyAddon:
         # Fresh derived-token cache on every full (re)load — stale access tokens
         # from a prior config must not outlive the binding shape that minted them.
         self._token_cache = DerivedTokenCache()
+        self._restart_credential_endpoint(snap.config)
+        self._restart_ssh_agent(snap.config, new_client, new_audit)
+
+    def _restart_ssh_agent(
+        self, config: Config, client: CachingSecretsClient, audit: AuditWriter
+    ) -> None:
+        """Bring the ssh-agent listener (ADR-0053) in line with the loaded
+        config. Always stops the old listener first — it holds the previous
+        config's bindings and caches, and a stale oracle is worse than a
+        brief connection refusal during reload."""
+        if self._ssh_agent is not None:
+            self._ssh_agent.stop()
+            self._ssh_agent = None
+        spec = config.ssh
+        if spec is None or not spec.enabled:
+            return
+        server = SshAgentServer(spec, client, audit)
+        server.start()
+        self._ssh_agent = server
+
+    def _restart_credential_endpoint(self, config: Config) -> None:
+        """Bring the ADC credential endpoint in line with the loaded config.
+        Always stops the old listener first: a stale one would keep serving the
+        previous placeholder, which the new config may no longer substitute."""
+        if self._credential_endpoint is not None:
+            self._credential_endpoint.stop()
+            self._credential_endpoint = None
+        # Re-resolve against the EFFECTIVE config: notes activation runs after
+        # Config validation and can replace the SecretSpec the endpoint was
+        # bound to, which would leave it serving a placeholder the live binding
+        # no longer recognises (Oracle review, 2026-09-11).
+        try:
+            spec = resolve_endpoint(config)
+        except ValueError:
+            _log.exception("credential endpoint could not be bound; not serving")
+            raise
+        if spec is None or not spec.enabled:
+            return
+        endpoint = CredentialEndpoint(spec)
+        endpoint.start()
+        self._credential_endpoint = endpoint
 
     def _resolve(
         self, config_path: str | Path, backend_override: object | None
@@ -331,6 +408,15 @@ class AgentVaultProxyAddon:
         if audit is not None:
             audit.set_honeytoken_names(_honeytoken_names(snap.config))
         self.config = snap.config
+        # The refreshed snapshot can carry a different placeholder or a replaced
+        # SecretSpec for the endpoint's binding; a listener left on the old one
+        # would hand clients a string this config no longer substitutes. A bind
+        # failure here must not take the refresh down — the bindings are already
+        # published and correct (Oracle review, 2026-09-11).
+        try:
+            self._restart_credential_endpoint(snap.config)
+        except Exception:  # noqa: BLE001
+            _log.exception("credential endpoint not restarted after notes refresh")
         new_names = frozenset(snap.config.secrets)
         if audit is not None and new_names != old_names:
             audit.emit(
@@ -416,6 +502,12 @@ class AgentVaultProxyAddon:
         if task is not None:
             task.cancel()
             self._refresh_task = None
+        if self._credential_endpoint is not None:
+            self._credential_endpoint.stop()
+            self._credential_endpoint = None
+        if self._ssh_agent is not None:
+            self._ssh_agent.stop()
+            self._ssh_agent = None
 
     def tls_clienthello(self, data: tls.ClientHelloData) -> None:
         """ADR-0026: scope TLS termination to bound hosts.
@@ -459,7 +551,10 @@ class AgentVaultProxyAddon:
         config, _client, audit, _companion_headers = self._capture_state()
         if config is None or audit is None:
             return
-        target_host = flow.request.pretty_host
+        # The address mitmproxy will dial, never the client-supplied authority:
+        # pretty_host prefers the Host/:authority header, which a lower-trust
+        # client controls independently of where the connection actually goes.
+        target_host = flow.request.host
         if destination_in_any_binding(config, target_host):
             flow.metadata["avp_request_id"] = str(uuid.uuid4())
             flow.metadata["avp_connect_host"] = target_host
@@ -518,8 +613,21 @@ class AgentVaultProxyAddon:
         request_id = flow.metadata.get("avp_request_id") or str(uuid.uuid4())
         flow.metadata["avp_request_id"] = request_id
 
-        target_host = flow.request.pretty_host
-        connect_host = flow.metadata.get("avp_connect_host")
+        # Authorize on the address mitmproxy dials, not the authority the client
+        # claims (pretty_host prefers the Host/:authority header). target_host
+        # threads down to every injector, so this is the single decision input
+        # for the header, body and signing paths alike.
+        target_host = flow.request.host
+        # G3 SNI/Host consistency: compare the claimed authority against that
+        # dialed address. In transparent mode request.host IS the
+        # CONNECT-established server address, so this reaches the tunnelled
+        # requests that flow.metadata never crosses the CONNECT boundary for.
+        claimed_host = flow.request.host_header
+        if claimed_host is not None:
+            claimed_host = claimed_host.split(":", 1)[0].rstrip(".").lower()
+        connect_host = flow.metadata.get("avp_connect_host") or (
+            claimed_host if claimed_host and claimed_host != target_host.lower() else None
+        )
         method = flow.request.method.upper()
         raw_path, _, query = flow.request.path.partition("?")
         # Git smart-HTTP push/clone carries its write intent in the
@@ -573,6 +681,15 @@ class AgentVaultProxyAddon:
             audit=audit,
             request_id=request_id,
             target_host=target_host,
+        )
+
+        self._audit_methods_default_deprecation(
+            flow=flow,
+            audit=audit,
+            request_id=request_id,
+            target_host=target_host,
+            method=method,
+            decision=decision,
         )
 
         # Execute the header verdict — may set flow.response on deny.
@@ -659,6 +776,59 @@ class AgentVaultProxyAddon:
                         "destination": {"host": target_host, "port": flow.request.port},
                     }
                 )
+
+    def _audit_methods_default_deprecation(
+        self,
+        *,
+        flow: http.HTTPFlow,
+        audit: AuditWriter,
+        request_id: str,
+        target_host: str,
+        method: str,
+        decision: Decision,
+    ) -> None:
+        """Advise once per (secret, host, verb) that a binding took a mutating
+        verb without naming ``methods:``.
+
+        Deduped per process: the advisory is a config smell, not a per-request
+        event, and emitting it on every call would bury the injection records
+        an operator actually reads (ADR-0047).
+        """
+        if decision.decision != "allowed":
+            return
+        binding = decision.matched_binding
+        if binding is None or binding.methods is not None:
+            return
+        if method not in _MUTATING_METHODS:
+            return
+        secret_name = decision.secret_name
+        assert secret_name is not None
+        # Keyed on the CONFIGURED host pattern, never the request host: a
+        # wildcard binding would otherwise let attacker-chosen subdomains grow
+        # this set without bound for the process lifetime (Oracle C3).
+        advisory_key = (secret_name, binding.host, method)
+        with self._unscoped_advised_lock:
+            if advisory_key in self._unscoped_advised:
+                return
+        written = _emit_advisory(
+            audit,
+            {
+                "type": "policy_advisory",
+                "request_id": request_id,
+                "decision": "allowed",
+                "reason": "binding_methods_unscoped",
+                "secret_name": secret_name,
+                "method": method,
+                "destination": {"host": target_host, "port": flow.request.port},
+            },
+        )
+        # Mark advised only on a SUCCESSFUL write. Marking first would let one
+        # transient audit failure silence this config smell for the whole
+        # process lifetime (Oracle final C2). A rare duplicate under
+        # concurrency is the cheaper failure than a permanently lost signal.
+        if written:
+            with self._unscoped_advised_lock:
+                self._unscoped_advised.add(advisory_key)
 
     def request(self, flow: http.HTTPFlow) -> None:
         """Sign a body-hashing request once the full body has buffered.

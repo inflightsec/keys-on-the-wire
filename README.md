@@ -2,109 +2,73 @@
 
 **Your AI agent never holds your API keys. It sends a placeholder; the real secret is swapped in on the wire.**
 
-Stops credential stealers (Shai-Hulud and similar) and prompt-injected agents from leaking your secrets. A compromised agent has nothing to take.
+Credential stealers like Shai-Hulud and the poisoned LiteLLM 1.107.0 on PyPI dump every env var they can reach. Behind kow, they get placeholders that are worthless anywhere else. Prompt-injected agents get the same nothing.
 
 [![PyPI](https://img.shields.io/pypi/v/keys-on-the-wire.svg)](https://pypi.org/project/keys-on-the-wire/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![CI](https://github.com/inflightsec/keys-on-the-wire/actions/workflows/test.yml/badge.svg)](https://github.com/inflightsec/keys-on-the-wire/actions/workflows/test.yml)
 
-## How it works
+**[keysonthewire.com](https://keysonthewire.com)** has the demo, a comparison against Vault Agent / Doppler / `op run`, and the [FAQ](https://keysonthewire.com/faq).
 
-1. Your agent sends a request with a *placeholder*, not the key.
-2. Keys on the Wire swaps in the real secret from your vault, in transit.
-3. The agent never sees the key. Nothing to leak, nothing to steal.
+![Keys on the Wire desktop walkthrough: ask, paste one note, done](docs/desktop-demo.gif)
+
+## Works with
+
+**Agents:** Claude Code · Codex · Cursor · any terminal agent, script or app that speaks HTTPS
+
+**Vaults:** Bitwarden Secrets Manager · Google Secret Manager · AWS Secrets Manager · macOS Keychain · local file (no vault needed)
+
+`kow run -- <command>` sets the proxy and CA variables for that one process. What each stack reads, and which you set yourself, is in the [compatibility matrix](docs/usage.md#compatibility-matrix).
+
+## How it works
 
 ![How Keys on the Wire substitutes secrets on the wire](docs/how-it-works-animated.svg)
 
-Under the hood it's a loopback HTTPS proxy. It fetches each credential from your vault (Bitwarden Secrets Manager, Google Secret Manager, or AWS Secrets Manager) just in time and injects it into the outbound request, so the calling process (your agent, or anything else you route through it) never holds the real bytes.
+1. Your agent sends a request with a *placeholder*, not the key.
+2. kow, a loopback HTTPS proxy, fetches the real secret from your vault just in time and swaps it in, only for the hosts (and optionally methods and paths) you bound it to.
+3. The agent never holds the real bytes. Unbound hosts get the placeholder or a 403, never the key, and every decision lands in an append-only audit log.
 
-## See it in action
+Bearer, `token`, X-API-Key, Basic, OAuth2 refresh and client-credentials, JWT bearer, GitHub App, HMAC and AWS SigV4 are all supported, and so are [MCP servers](docs/adrs/ADR-0040-mcp-server-credential-broker.md) (`kow mcp install`).
 
-[![Keys on the Wire demo: prompt injection vs. credential isolation](docs/demo.svg)](docs/demo.cast)
-
-## Quickstart
-
-**1. Install** (Linux `pipx`, macOS `brew`):
+## Try it in two minutes, no vault
 
 ```bash
-pipx install 'keys-on-the-wire[bitwarden]'
-# macOS: brew install inflightsec/keys-on-the-wire/keys-on-the-wire
-sudo kow setup --bws
+pipx install keys-on-the-wire        # or: brew install inflightsec/keys-on-the-wire/keys-on-the-wire
+sudo kow setup --static              # service user, CA, and a starter EXAMPLE_API_KEY bound to example.com
+kow run -- curl -s -o /dev/null -w '%{http_code}\n' --cacert /etc/kow/ca.pem \
+  -H "Authorization: Bearer example_PLACEHOLDER_0001" https://example.com
+sudo tail -n1 /var/log/kow/audit.jsonl
+# macOS paths: /usr/local/etc/kow/ca.pem and /usr/local/var/log/kow/audit.jsonl
 ```
 
-**2. Install the skill** so your agent writes the binding for you:
+The audit line shows kow swapping the placeholder for the real value on the way to `example.com`. The `static` backend keeps that value in a file owned by root and readable only by the `kow` service user, so neither you nor your agent can read it. It is for trying kow out. For real keys, use a vault.
 
-```
-/plugin marketplace add inflightsec/keys-on-the-wire
-/plugin install kow@keys-on-the-wire
-```
+## Use it for real
 
-**3. Broker a service.** Say *"route the Stripe API through Keys on the Wire."* The skill mints the placeholder and prints the exact note to paste into your vault. It never sees your key.
+1. **Set up your vault:** `sudo kow setup --bws`, `--gsm`, `--aws`, or `--keychain` (macOS). [Prerequisites](docs/prerequisites.md) covers the vault side.
+2. **Broker a key.** Paste this to your agent:
+   ```
+   Read https://keysonthewire.com/install and set up kow for me.
+   ```
+   It mints the placeholder and prints a one-line `# kow-binding` note to paste into the secret's Notes field. It never sees your key. In Claude Code you can use the [bundled skill](skills/kow/) instead: `/plugin marketplace add inflightsec/keys-on-the-wire`, then `/plugin install kow@keys-on-the-wire`.
+3. **Run your agent through it:** `kow env && kow run claude`.
 
-**4. Add the real key** to your vault with that note, then route your agent through the proxy:
+The [Quickstart](docs/quickstart.md) walks the same path in full.
 
-```bash
-kow env && kow run claude
-```
+## Before you point it at production keys
 
-Done. The agent only ever sends the placeholder; Keys on the Wire swaps in the real key on the wire.
-
-New to this? The [Quickstart guide](docs/quickstart.md) walks the first run in full, and [Prerequisites](docs/prerequisites.md) covers vault setup. Prefer shell env vars over `kow run`? See [Usage](docs/usage.md).
-
-## Broker an MCP server
-
-Each MCP server holds a long-lived upstream token (a GitHub PAT, a Slack or Brave key) in cleartext in your client config, where every server the client loads can read it. `kow mcp install` replaces that standing secret with a placeholder and routes the server's egress through the proxy:
-
-```
-kow mcp install github --host api.github.com --env-var GITHUB_PERSONAL_ACCESS_TOKEN \
-  --server-cmd "npx -y @modelcontextprotocol/server-github"
-```
-
-It prints the vault note to paste and the exact `claude mcp add --env` / `codex mcp add --env` command. Propose-only for the vault; the secret value is never touched. Design and threat model: [ADR-0040](docs/adrs/ADR-0040-mcp-server-credential-broker.md).
-
-## The binding is one line
-
-Onboarding a credential is not hand-written YAML. The bundled [kow skill](skills/kow/) asks the auth shape and host, then tells you exactly what to paste into your secret's Notes field:
-
-```
-# kow-binding
-api.acme.com
-```
-
-The marker line is what makes it a binding. A note whose first line isn't `# kow-binding` (or the still-accepted `# avp-binding`) stays a plain human description, never parsed ([ADR-0025](docs/adrs/ADR-0025-notes-binding-marker.md)). The assistant proposes; you apply. It never sees or stores the secret.
+- **It stops theft, not misuse.** A hijacked agent can still *use* a bound key within its scope while it runs. Narrow bindings with `methods:` and `paths:`. [Is it for you?](docs/is-it-for-you.md) draws the full boundary.
+- **Fail-closed is the only mode.** If kow is down, routed calls fail; they never go out with a real key by accident.
+- **Trial it behind one process.** `kow run` keeps the variables out of your login shell. See [Single process](docs/single-process.md).
 
 ## Docs
 
-**Start here**
-- [Is Keys on the Wire for you?](docs/is-it-for-you.md) covers what it does, what it deliberately does not, and when to reach for it. Start here if you're evaluating.
-- [Quickstart](docs/quickstart.md) is a 10-minute first run ending in a visible substitution.
-- [Prerequisites](docs/prerequisites.md) sets up your vault. Do this first.
+**Start here:** [Is it for you?](docs/is-it-for-you.md) · [Quickstart](docs/quickstart.md) · [Prerequisites](docs/prerequisites.md) · [Concepts](docs/concepts.md)
 
-**Understand**
-- [Concepts](docs/concepts.md) explains placeholder, binding, the CA, and fail-closed in plain terms.
-- [Architecture](docs/architecture.md) is the threat model, the G1 to G9 invariants, hardening, and residual risks.
+**Install and operate:** [Usage](docs/usage.md) · [Linux](docs/install-systemd.md) · [Docker](docs/docker.md) · [macOS](https://github.com/inflightsec/homebrew-keys-on-the-wire) · [Google Secret Manager](docs/gcp-secret-manager.md) · [Isolation on Linux](docs/linux-isolation.md) / [macOS](docs/macos-isolation.md) · [Troubleshooting](docs/troubleshooting.md)
 
-**Install and operate**
-- Install: [Linux](docs/install-systemd.md) · [Docker](docs/docker.md) · [macOS](https://github.com/inflightsec/homebrew-keys-on-the-wire)
-- [Usage](docs/usage.md) points your agent at the proxy.
-- [Linux isolation](docs/linux-isolation.md) composes Keys on the Wire with `bubblewrap` for filesystem sandboxing.
-- [macOS isolation](docs/macos-isolation.md) explains the deployment that makes the boundary real — the agent in a separate account (SandVault), kow as a LaunchAgent in yours — and exactly what the Keychain does and does not buy when both run as the same user.
-- [Google Secret Manager](docs/gcp-secret-manager.md) covers keyless auth and end-to-end testing.
-
-**Reference**
-- [bindings.example.yaml](bindings.example.yaml) is the full config schema.
-- [Adapter architecture](docs/adapter-architecture.md) covers the vault backends and how to add one.
-- [Comparison](docs/comparison.md) weighs Keys on the Wire against Vault Agent, Doppler, `op run`, `superfly/tokenizer`, OneCLI, and others.
-- [CHANGELOG](./CHANGELOG.md) · [SECURITY](./SECURITY.md) · [CONTRIBUTING](./CONTRIBUTING.md) · [CREDITS](./CREDITS.md)
+**Reference:** [Architecture and threat model](docs/architecture.md) · [bindings.example.yaml](bindings.example.yaml) · [Adapters](docs/adapter-architecture.md) · [Comparison](docs/comparison.md) · [Terminal demo](docs/demo.cast) · [CHANGELOG](./CHANGELOG.md) · [SECURITY](./SECURITY.md) · [CONTRIBUTING](./CONTRIBUTING.md)
 
 ## Open source, no lock-in
 
-Every feature is in this repo under Apache-2.0. No paywalled tier, enterprise edition, hosted service, or telemetry. You can read the whole thing end to end (a few thousand lines) and run it forever. The goal is fewer real keys inside AI agents everywhere; if an [alternative](docs/comparison.md) fits your setup better, use that.
-
-The proxy never phones home. Its only outbound connections are to the vault endpoint you configure and the upstream APIs your agent calls. The audit log is local-only by default; optional [off-box shipping](docs/adrs/ADR-0019-off-box-audit-shipping.md) forwards it, from a separate sidecar and never the proxy, only to a collector you run and control.
-
-The patent grant is deliberate for a security tool ([ADR-0037](docs/adrs/ADR-0037-relicense-apache-2.0.md)). One optional dependency is not open source: the Bitwarden backend pulls [`bitwarden-sdk`](https://pypi.org/project/bitwarden-sdk/) under Bitwarden's proprietary [SDK license](https://github.com/bitwarden/sdk). You install it yourself only if you use that backend (`[bitwarden]`); the AWS Secrets Manager, Google Secret Manager, and env backends are 100% open source. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Releases up to 0.9.0 remain available under their original MIT terms and the `kow` name.
-
----
-
-\* Formerly `kow`. The CLI is now `kow`; the old `avp` command still works this release and is removed in the next major. The note marker now defaults to `# kow-binding` (the old `# avp-binding` is still accepted); the on-disk paths keep their names this release for backward compatibility. See [ADR-0045](docs/adrs/ADR-0045-rename-keys-on-the-wire.md).
+Apache-2.0, no paid tier, no hosted service, no telemetry. kow only talks to your vault and the APIs your agent calls. The optional Bitwarden backend depends on [`bitwarden-sdk`](https://pypi.org/project/bitwarden-sdk/), which is not open source; see [NOTICE](NOTICE).

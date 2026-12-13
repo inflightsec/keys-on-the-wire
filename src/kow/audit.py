@@ -15,7 +15,25 @@ from typing import Any
 #   v3 -> ADR-0019: add the `honeytoken_triggered` event, emitted as a
 #         follow-up to any inject_decision whose secret is flagged
 #         `honeytoken: true`. No new fields on any existing event.
-AUDIT_CONTRACT_VERSION = 3
+#   v4 -> ADR-0047: new event type `policy_advisory` (own type so advisories
+#         never inflate inject_decision counts), carrying the reason
+#         `binding_methods_unscoped` plus a `method` field. No new field on
+#         inject_decision.
+#   v5 -> ADR-0053: three ssh-agent oracle events — `ssh_session_bound`,
+#         `ssh_sign_allowed`, `ssh_sign_denied`. Key material never appears;
+#         keys are named by SHA256 fingerprint only. No change to any
+#         existing event.
+#   v6 -> ADR-0053 amendment: `forwarded` on `ssh_sign_allowed` /
+#         `ssh_sign_denied`. ALWAYS a boolean, never null, and
+#         CONNECTION-scoped: true once any verified session-bind on that agent
+#         connection declared itself a forwarding binding. It is deliberately
+#         NOT the matched session's own flag — a forwarded remote relays its
+#         bind with that flag false (see ADR-0053 amendment), so a per-session
+#         reading would under-report the exact case operators care about. Adds
+#         the deny reason `forwarded_session_refused`. Post-match denials now
+#         also carry `dest_host_key_fpr` + `session_bound: true`, which they
+#         previously under-reported. No field removed or renamed.
+AUDIT_CONTRACT_VERSION = 6
 
 # inject_decision `reason` for a secret whose BWS note carries no binding
 # (empty/missing note, or a mapping with no `host`). Distinct from
@@ -72,6 +90,21 @@ AUDIT_EVENT_TYPES: frozenset[str] = frozenset(
         # and the bound set CHANGED (secret added/removed). Carries added/removed
         # secret names only, never values. Silent when nothing changed.
         "notes_refreshed",
+        # ADR-0047: a policy ADVISORY, deliberately NOT an inject_decision.
+        # Consumers count allowed inject_decision records as successful
+        # injections; an advisory is not one, and folding it into that type
+        # would silently inflate every operator's injection count. Carries the
+        # same minimized fields (names, host, verb) and never a secret value.
+        "policy_advisory",
+        # ADR-0053: the ssh-agent signing oracle. `ssh_session_bound` records
+        # a verified session-bind (destination host key fingerprint +
+        # forwarding flag); `ssh_sign_allowed` / `ssh_sign_denied` record the
+        # signing verdict, fsynced BEFORE the signature bytes reach the
+        # client socket (the G6 analogue — the signature is the injection).
+        # Fingerprints only, never key blobs or signed data.
+        "ssh_session_bound",
+        "ssh_sign_allowed",
+        "ssh_sign_denied",
     }
 )
 

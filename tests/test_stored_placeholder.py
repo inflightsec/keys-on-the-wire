@@ -146,15 +146,20 @@ def test_inconsistent_indentation_still_fails_loud():
 
 def test_helper_extracts_valid_stored():
     note = f"# avp-binding\nhost: api.example.com\nplaceholder: {_STORED}\n"
-    assert stored_placeholder_from_note(note) == _STORED
+    assert stored_placeholder_from_note(note, secret_name="K") == _STORED
 
 
 def test_helper_none_for_unmarked_missing_or_invalid():
-    assert stored_placeholder_from_note(None) is None
-    assert stored_placeholder_from_note("just a human description") is None
-    assert stored_placeholder_from_note("# avp-binding\nhost: api.example.com\n") is None
+    assert stored_placeholder_from_note(None, secret_name="K") is None
+    assert stored_placeholder_from_note("just a human description", secret_name="K") is None
     assert (
-        stored_placeholder_from_note("# avp-binding\nhost: api.example.com\nplaceholder: weak\n")
+        stored_placeholder_from_note("# avp-binding\nhost: api.example.com\n", secret_name="K")
+        is None
+    )
+    assert (
+        stored_placeholder_from_note(
+            "# avp-binding\nhost: api.example.com\nplaceholder: weak\n", secret_name="K"
+        )
         is None
     )
 
@@ -375,7 +380,9 @@ def test_binding_new_gsm_embeds_placeholder(capsys):
         capsys,
     )
     assert code == 0
-    assert "placeholder: avp-PLACEHOLDER-" in out.replace("\\n", "\n")
+    # Newly minted placeholders carry the `kow-` prefix; `avp-` ones are still
+    # accepted on read but are no longer emitted. See test_rename_backcompat.
+    assert "placeholder: kow-PLACEHOLDER-" in out.replace("\\n", "\n")
 
 
 # ── addon end-to-end ────────────────────────────────────────────────────────
@@ -475,3 +482,21 @@ backend:
     flow = _make_request("api.anthropic.com", {"x-api-key": victim_derived})
     addon.requestheaders(flow)
     assert flow.request.headers["x-api-key"] == real
+
+
+def test_note_header_name_must_be_an_http_token():
+    """Oracle review 2026-10-11: the category guard permits ':' and ' ' in the
+    note-settable header NAME; RFC 7230 token grammar does not. Fail-closed
+    per-secret, since a colon relocates the name/value split upstream."""
+    for bad in ("X-Api-Key: sneaky", "X Api Key", "Authéorization"):
+        note = f'# avp-binding\nhost: api.example.com\nheader: {bad}\nformat: "Bearer {{secret}}"\n'
+        assert isinstance(_parse(note), InvalidBinding), bad
+
+
+def test_note_header_name_token_chars_still_pass():
+    """Control: every character class RFC 7230 permits stays accepted."""
+    note = (
+        '# avp-binding\nhost: api.example.com\nheader: X-Api_Key.v2~ok\nformat: "Bearer {secret}"\n'
+    )
+    result = _parse(note)
+    assert isinstance(result, ParsedBinding)
