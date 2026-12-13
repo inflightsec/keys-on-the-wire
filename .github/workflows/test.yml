@@ -78,7 +78,16 @@ jobs:
           # Keep tests deterministic — no real BWS calls, no real mitmproxy
           # CA generation. Anything that needs those should use a fixture.
           PYTHONDONTWRITEBYTECODE: '1'
-        run: pytest -q --strict-markers --strict-config
+        # `-m "not specs"`: the Quint conformance battery is owned by the
+        # dedicated `specs` job, which sets KOW_REQUIRE_QUINT=1 so a missing
+        # quint fails rather than skips. Running it here too bought nothing and
+        # cost reds: this job resolves quint through `npx`, which downloads the
+        # Rust evaluator from GitHub UNAUTHENTICATED, so a shared-runner IP that
+        # is over the hourly anonymous limit turns all 12 conformance tests red
+        # in a job that has nothing to do with the models. Observed on PR #49
+        # and again on main. The spec gate did not get weaker — it moved to the
+        # one job that enforces it.
+        run: pytest -q --strict-markers --strict-config -m "not specs"
 
   attacks:
     # Adversarial attack gallery (ADR-0043) as its own gate. These exploits
