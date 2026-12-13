@@ -215,7 +215,41 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" \
-            --title "$TAG" \
-            --notes-file release-notes.md \
-            /tmp/dist/*
+          set -euo pipefail
+          # IDEMPOTENT ON PURPOSE. A tag can reach this workflow in two ways:
+          # pushed bare, or created together with a GitHub Release. The second
+          # is what `gh release create` does, and it is the natural thing for a
+          # human or a release script to run, so the release often ALREADY
+          # EXISTS by the time this step runs. v1.2.0 failed exactly here with
+          # "a release with the same tag name already exists", after everything
+          # upstream had succeeded: built, published to PyPI, smoke-installed
+          # from real PyPI. A red run on a release that shipped correctly is
+          # worse than useless, because it trains you to ignore this workflow.
+          #
+          # The target end state is the same either way: the release exists,
+          # its notes match CHANGELOG.md, and both distributions are attached.
+          rc=0
+          view_err="$(gh release view "$TAG" 2>&1 >/dev/null)" || rc=$?
+          echo "gh release view rc=$rc"
+          if [ "$rc" -eq 0 ]; then
+            echo "release $TAG already exists; updating its notes and assets"
+            gh release edit "$TAG" --notes-file release-notes.md
+            # --clobber so re-running this job is safe rather than a name clash.
+            gh release upload "$TAG" /tmp/dist/* --clobber
+          else
+            # Only ABSENCE may be treated as absence. Any other failure (auth,
+            # rate limit, network) must stop the job, never be read as "no
+            # release yet" and silently papered over by creating one.
+            printf 'view stderr: %s\n' "$view_err"
+            case "$view_err" in
+              *"release not found"*|*"Not Found"*|*"not found"*) : ;;
+              *) echo "::error::gh release view failed for a reason other than absence"; exit 1 ;;
+            esac
+            gh release create "$TAG" \
+              --title "$TAG" \
+              --notes-file release-notes.md \
+              /tmp/dist/*
+          fi
+          echo "----- final state -----"
+          gh release view "$TAG" --json tagName,assets \
+            --jq '"tag=\(.tagName) assets=\([.assets[].name] | join(", "))"'
