@@ -1,3 +1,7 @@
+# macos-14 was dropped from every matrix on 2026-12-06. It is no longer in
+# actions/runner-images' available list (GA is macos-15 and macos-26), and all
+# three macos-14 jobs on PR #49 failed in ~1s with empty logs. Adding macos-26
+# is a deliberate follow-up, not a silent platform swap inside a release.
 name: macos-e2e
 
 # The macOS end-to-end legs, on both architectures. These run the SAME scripts a
@@ -38,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     # step-security/harden-runner is Linux-only, so these jobs run with NO egress
@@ -76,7 +80,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -102,7 +106,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -124,7 +128,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -150,7 +154,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

@@ -193,6 +193,28 @@ def _rewrite_token(fmt: str, secret_name: str) -> str:
     return fmt.replace(_NOTE_SECRET_TOKEN, "{" + secret_name + "}")
 
 
+class _NoAliasLoader(yaml.SafeLoader):
+    """SafeLoader that rejects aliases and deep nesting, both bounded before
+    any expansion runs. The flat note grammar needs neither. Aliases fed
+    through merge keys expand exponentially (a 683-byte note cost ~29s of CPU
+    in the shared reload loop), and deep flow nesting recurses to Python's
+    limit (~2.6s for a 3 KB note) before failing."""
+
+    _MAX_DEPTH = 32
+    _depth = 0
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.YAMLError("YAML aliases are not allowed in binding notes")
+        if self._depth >= self._MAX_DEPTH:
+            raise yaml.YAMLError("binding note is nested too deeply")
+        self._depth += 1
+        try:
+            return super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
+
+
 def _load_note_mapping(secret_name: str, note: str) -> dict | NoBinding | InvalidBinding:
     """YAML-load + shape/key checks. Returns the raw mapping on success, or
     the terminal NoBinding/InvalidBinding outcome. Split from
@@ -206,8 +228,12 @@ def _load_note_mapping(secret_name: str, note: str) -> dict | NoBinding | Invali
     # has no common prefix, so it is left untouched and still fails loud.
     note = textwrap.dedent(note)
     try:
-        raw = yaml.safe_load(note)
-    except yaml.YAMLError as e:
+        raw = yaml.load(note, Loader=_NoAliasLoader)  # noqa: S506  # nosec B506 — SafeLoader subclass
+    # Any loader failure is a malformed note. PyYAML's constructors raise far
+    # more than YAMLError on hostile scalars (ValueError for `2026-02-30`,
+    # AttributeError/KeyError/IndexError for bad explicit tags, RecursionError
+    # for deep nesting), and one escaping aborts resolution for EVERY secret.
+    except Exception as e:  # noqa: BLE001
         return InvalidBinding(
             secret_name,
             f"note is not valid YAML: {type(e).__name__}. "
@@ -304,7 +330,30 @@ def parse_notes_binding(
     ``placeholder`` is the env-side placeholder the daemon assigned to this
     secret (from the placeholder map); it's stamped into the SecretSpec so
     the addon's placeholder matching works identically to the file path.
+
+    Total by contract: the note is vault-writable input, and every caller
+    loops over all secrets, so an exception here would abort resolution for
+    every secret instead of failing this one closed. Hostile YAML reaches
+    our own post-load code too (a 3600-digit hex int makes repr() raise
+    ValueError), so the guard sits around the whole parse, not just the load.
     """
+    try:
+        return _parse_notes_binding(secret_name=secret_name, placeholder=placeholder, note=note)
+    except Exception as e:  # noqa: BLE001
+        _log.exception("secret %r: unexpected error parsing binding note", secret_name)
+        return InvalidBinding(
+            secret_name,
+            f"note could not be parsed ({type(e).__name__}); simplify it to the "
+            "flat mapping documented for binding notes.",
+        )
+
+
+def _parse_notes_binding(
+    *,
+    secret_name: str,
+    placeholder: str,
+    note: str | None,
+) -> NoBinding | InvalidBinding | ParsedBinding:
     # Empty / whitespace-only / absent -> no binding (NOT malformed).
     if note is None or not note.strip():
         return NoBinding(secret_name)
@@ -555,10 +604,17 @@ def stored_placeholder_from_note(note: str | None, *, secret_name: str) -> str |
     """
     if note is None or not note.strip():
         return None
-    gated = _strip_binding_marker(secret_name, note)
-    if isinstance(gated, NoBinding | InvalidBinding):
+    # Same per-secret isolation as parse_notes_binding: `kow env` loops over
+    # every secret, so an escape here would drop the pinned placeholders of
+    # every secret after this one.
+    try:
+        gated = _strip_binding_marker(secret_name, note)
+        if isinstance(gated, NoBinding | InvalidBinding):
+            return None
+        loaded = _load_note_mapping(secret_name, gated)
+    except Exception:  # noqa: BLE001
+        _log.exception("secret %r: unexpected error reading stored placeholder", secret_name)
         return None
-    loaded = _load_note_mapping(secret_name, gated)
     if isinstance(loaded, NoBinding | InvalidBinding):
         return None
     stored = loaded.get("placeholder")
